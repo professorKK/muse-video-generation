@@ -117,6 +117,9 @@ const key='yingxu.deck.v1',reduce=matchMedia('(prefers-reduced-motion: reduce)')
 let d=sample(2),step=0,which=0,si=0,pi=0,snapshots=[],forward=[],lastEdit='',lastTime=0,tid,stimer,dirty=false;
 try{let saved=JSON.parse(localStorage.getItem(key));if(saved){d=normalize(saved.d);step=clamp(saved.step|0,0,7);si=clamp(saved.si|0,0,d.shots.length-1);pi=clamp(saved.pi|0,0,Math.max(0,d.people.length-1));if(/^火车出隧道/.test(d.theme)){d=sample(2);step=0;si=0;pi=0}else if(/^火车窗外·出隧道/.test(d.theme)&&d.shots.length===3&&d.shots.map(s=>s.len).join(',')==='7,6,7'){const fix=o=>{for(let k in o){if(typeof o[k]==='string')o[k]=o[k].replaceAll('过了一会儿火车冲出隧道','第 4 秒火车冲出隧道').replaceAll('漫长幽暗的隧道','开头仅 4 秒的幽暗隧道').replaceAll('群山深处的长隧道','群山深处的隧道（只停留开头 4 秒）').replaceAll('前半段压迫紧凑，出洞瞬间豁然打开，后半段舒展辽阔','0–4 秒隧道内压迫紧凑，第 4 秒出洞瞬间豁然打开，4–8 秒森林峡谷展开，8–20 秒舒展辽阔、充分展示原始森林全景');else if(o[k]&&typeof o[k]==='object')fix(o[k])}};fix(d);d.shots.forEach((s,i)=>s.len=[4,4,12][i]);if(d.shots[2].title==='窗外原始森林')d.shots[2].title='窗外原始森林全景'}}}catch{}
 const ideas=['一位旅人在日落前登上山巅，风吹起红围巾，飞鸟掠过暮色中的山谷。','一只夜班送信的猫，穿过霓虹小巷，把一封迟到十年的信交到收件人手中。','六个原始人围着篝火膜拜旋转的 AI 标志，每次听到新名字便集体跑向右侧。','一场夏末的阵雨让两位老朋友在旧车站重逢。','一颗咖啡豆从高山庄园出发，最后变成清晨窗边的一杯热咖啡。'];
+// AI 自动补全（v1.8.0）：按钮在「找灵感」右手边，补全中禁用并改文案；
+// 弹窗与服务端调用在 React 壳，经 window.__museAiFill 桥接。
+let aiFillBusy=false;
 function toast(t,undo=false){clearTimeout(tid);$('toast').innerHTML=esc(t)+(undo?'<button data-act="undo">撤销</button>':'');$('toast').classList.add('show');tid=setTimeout(()=>$('toast').classList.remove('show'),undo?4100:2800)}
 function savedStatus(t,err=false){for(let id of ['saveStatus','savemob']){$(id).classList.toggle('error',err);$(id).innerHTML=ic(err?'help':'checked')+esc(t)}}
 function snapshot(){return {d:structuredClone(d),si,pi,step}}
@@ -166,7 +169,7 @@ const pair=(x,y)=>wrap(x+y,'grid2');
 function param(){
  let ars=ratios.slice(0,4).concat(ratios.indexOf(d.ratio)<4?['3:5']:[d.ratio]);
  const aspect=ars.map(a=>{let [x,y]=a.split(':').map(Number),s=Math.min(35/x,27/y);return '<button class="ratio '+(d.ratio===a?'sel':'')+'" aria-pressed="'+(d.ratio===a)+'" data-act="ratio" data-v="'+a+'"><i><b style="width:'+Math.round(x*s)+'px;height:'+Math.round(y*s)+'px"></b></i>'+a+'</button>'}).join('');
- return '<div class="field"><label for="theme">视频主题</label><div class="topicbox"><textarea rows="3" id="theme" maxlength="3000" data-path="theme" placeholder="用一句话描述你想拍的故事，例如：一位旅人在日落前登上山巅，望向金色的云海……">'+esc(d.theme)+'</textarea><div class="spread topicfoot">'+btn('idea','dice','找灵感','')+'<span id="count" class="mono">'+d.theme.length+' / 3000</span></div></div></div>'+
+ return '<div class="field"><label for="theme">视频主题</label><div class="topicbox"><textarea rows="3" id="theme" maxlength="3000" data-path="theme" placeholder="用一句话描述你想拍的故事，例如：一位旅人在日落前登上山巅，望向金色的云海……">'+esc(d.theme)+'</textarea><div class="spread topicfoot"><div class="row" style="gap:8px">'+btn('idea','dice','找灵感','')+btn('aiFill','magic',aiFillBusy?'AI 补全中…':'AI 自动补全','btn hot compact','',aiFillBusy?'disabled':'')+'</div><span id="count" class="mono">'+d.theme.length+' / 3000</span></div></div></div>'+
  '<div class="field"><div class="spread"><span class="label">画面比例 <small>'+((a)=>a[0]===a[1]?'方形':a[0]>a[1]?'横屏':'竖屏')(dimensions(d))+'</small></span>'+btn('ratioMore','','更多比例','hyper')+'</div><div class="aspects">'+aspect+'</div></div>'+
  '<div class="field"><div class="spread"><span class="label">视频时长</span>'+(d.shots.length>1?'<small>按比例调整 '+d.shots.length+' 个镜头</small>':'')+'</div><div class="durations">'+[5,10,15,20,30].map(n=>selected('duration',n,n+' 秒',total(d)===n)).join('')+stepper(total(d),'all','视频总时长（秒）')+'</div></div>'+
  pair(selectF('resolution','分辨率',options.resolution),selectF('fps','帧率',options.fps,' FPS'))+
@@ -267,6 +270,10 @@ function frameFor(i,s){
 }
 window.__museGetProject=()=>JSON.parse(JSON.stringify(d));
 window.__museShotKeys=()=>d.shots.map((s,i)=>shotKey(i));
+// AI 自动补全：React 壳同步补全中状态到按钮；补全结果经 normalize 校验后
+// 作为一步填入（replace 先 remember，撤销可恢复补全前的草稿）。
+window.__museSetAiFillBusy=b=>{aiFillBusy=!!b;const el=document.querySelector('[data-act=aiFill]');if(el){el.disabled=aiFillBusy;el.innerHTML=ic('magic')+(aiFillBusy?'AI 补全中…':'AI 自动补全')}};
+window.__museApplyProject=proj=>{try{replace(normalize({...proj,version:1}),'AI 已补全八个步骤，可在此基础上修改');return true}catch{toast('补全结果格式不对，没有填入，当前草稿未改动');return false}};
 window.__museRefreshPreview=()=>{lastItem='';draw()};
 function fit(){
  let [w,h]=dimensions(d),scale=Math.min(1,1280/Math.max(w,h));w=Math.round(w*scale/2)*2;h=Math.round(h*scale/2)*2;
@@ -504,6 +511,7 @@ const actions={
  go:n=>go(+n),steps:()=>openDialog('选择创作步骤','<div class="navlist">'+navHTML()+'</div><div class="row rowEnd">'+btn('help','help','使用指南','btn ghost')+btn('jump','text','查看提示词','btn')+'</div>'),
  new:()=>openDialog('新建项目','<p class="subtle">将开始一个空白项目。当前草稿可先保存为文件，也可以稍后撤销。</p><div class="row rowEnd">'+btn('save','save','保存当前项目','btn outline')+btn('confirmNew','plus','新建空白项目','btn light')+'</div>'),
  confirmNew:()=>replace(blank(),'已新建项目'),menu:()=>toggleMenu($('menu').hidden),save:saveJSON,open:()=>$('open').click(),confirmOpen:()=>{if(pending)replace(pending,'已打开项目');pending=null},txt:exportTXT,undo:()=>restore(true),redo:()=>restore(false),close:()=>rec?stopCapture(true):closeDialog(),help,samples,pickSample:n=>replace(sample(+n),'示例已载入'),
+ aiFill:()=>{if(aiFillBusy)return;if(window.__museAiFill)window.__museAiFill();else toast('AI 自动补全还没准备好，稍后再试')},
  idea:()=>{openDialog('选一个故事起点',wrap('<p class="subtle">点击填入视频主题，其他设置不变。</p>'+ideas.map((text,i)=>btn('pickIdea','bulb',text,'sample',i)).join('')))},pickIdea:i=>{closeDialog();edit(()=>d.theme=ideas[+i],'主题已填入')},
  ratio:r=>{closeDialog();edit(()=>d.ratio=r)},ratioMore:()=>openDialog('选择画面比例','<div class="chips">'+ratios.map(r=>selected('ratio',r,r,r===d.ratio)).join('')+'</div>'),
  duration:n=>adjust('all',+n),amount:v=>{const k=v.slice(0,-1);adjust(k,Math.max(.1,(k==='all'?total(d):d.shots[si].len)+(v.endsWith('+')?1:-1)))},

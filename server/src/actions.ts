@@ -73,6 +73,157 @@ async function frameToShape(ctx: Ctx, row: FrameRow): Promise<z.infer<typeof fra
 
 const okResponse = z.object({ ok: z.literal(true) });
 
+// AI 自动补全（v1.8.0，KK 要求）：用户用一段话说想法，AI 把八步流程
+// 全部补全成现有字段结构，用户再在此基础上修改。结构化生成 + 字段校验，
+// 校验不过如实报错，绝不把半成品填进工作台。
+const aiText = (max = 800) => z.string().trim().min(1).max(max);
+const aiProjectSchema = z.object({
+  theme: aiText(1500),
+  ratio: z.enum(["16:9", "9:16", "1:1", "4:3", "3:5", "5:3", "4:5", "3:4", "21:9"]),
+  durationSecs: z.number().min(3).max(180),
+  resolution: z.enum(["720P", "1080P", "2K", "4K"]),
+  fps: z.union([
+    z.literal(24),
+    z.literal(25),
+    z.literal(30),
+    z.literal(50),
+    z.literal(60),
+  ]),
+  // 画面风格
+  style: aiText(200),
+  color: aiText(),
+  texture: aiText(),
+  motion: aiText(),
+  mood: aiText(),
+  // 场景环境
+  time: aiText(),
+  place: aiText(),
+  weather: aiText(),
+  light: aiText(),
+  front: aiText(),
+  middle: aiText(),
+  back: aiText(),
+  layout: aiText(),
+  world: aiText(),
+  // 人物设定
+  people: z
+    .array(
+      z.object({
+        name: aiText(200),
+        look: aiText(),
+        clothes: aiText(),
+        nature: aiText(),
+        signature: aiText(),
+      }),
+    )
+    .min(1)
+    .max(12),
+  consistency: aiText(1200),
+  // 分镜脚本
+  shots: z
+    .array(
+      z.object({
+        title: aiText(100),
+        len: z.number().min(0.5).max(60),
+        size: z.enum(["大远景", "远景", "全景", "中远景", "中景", "中近景", "近景", "特写", "大特写"]),
+        angle: z.enum(["平视", "仰视", "俯视", "鸟瞰", "侧视", "过肩", "背面", "第一人称"]),
+        move: z.enum([
+          "固定镜头",
+          "缓慢推进",
+          "缓慢拉远",
+          "向右平移",
+          "向左平移",
+          "向上摇镜",
+          "向下摇镜",
+          "跟随拍摄",
+          "环绕运镜",
+          "手持镜头",
+        ]),
+        action: aiText(1500),
+        face: aiText(),
+        change: aiText(),
+        lines: aiText(1200),
+        cut: z.enum(["直接切换", "淡入淡出", "叠化", "跟随转场", "匹配剪辑", "一镜到底", "黑场收尾"]),
+        note: aiText(),
+      }),
+    )
+    .min(2)
+    .max(12),
+  // 声音设计
+  voice: aiText(),
+  narration: aiText(),
+  ambient: aiText(),
+  sound: aiText(),
+  music: aiText(),
+  space: aiText(),
+  sync: aiText(),
+  // 负向提示词（只能从工作台现有清单里选）
+  exclude: z
+    .array(
+      z.enum([
+        "人物外貌变化",
+        "服装变化",
+        "人物数量变化",
+        "多余肢体",
+        "面部变形",
+        "手指畸形",
+        "画面闪烁",
+        "画质模糊",
+        "过度曝光",
+        "过度运动模糊",
+        "动作僵硬",
+        "物体变形",
+        "镜头跳切",
+        "镜头剧烈抖动",
+        "场景突变",
+        "道具凭空消失",
+        "背景穿帮",
+        "字幕",
+        "水印",
+        "文字说明",
+        "多余对白",
+        "背景音乐",
+        "无关音效",
+      ]),
+    )
+    .min(3)
+    .max(23),
+  avoid: aiText(1200),
+  // 核心创意
+  message: aiText(),
+  feeling: aiText(),
+  conflict: aiText(),
+  purpose: aiText(1200),
+  ending: aiText(),
+});
+
+// 把各镜头时长等比缩放到总时长，0.1 秒取整，保证时间段连续不重叠、
+// 总和与 durationSecs 严格相等（模型算术差一点也不把错时间填给用户）。
+function fitShotLengths(lens: number[], totalSecs: number): number[] {
+  const units = Math.round(totalSecs * 10);
+  const rawSum = lens.reduce((a, b) => a + b, 0) || 1;
+  const exact = lens.map((l) => (l / rawSum) * units);
+  const fitted = exact.map((u) => Math.max(5, Math.floor(u)));
+  let diff = units - fitted.reduce((a, b) => a + b, 0);
+  const byFrac = exact
+    .map((u, i) => ({ i, frac: u - Math.floor(u) }))
+    .sort((a, b) => b.frac - a.frac);
+  let k = 0;
+  while (diff > 0 && byFrac.length) {
+    const idx = byFrac[k % byFrac.length]?.i ?? 0;
+    fitted[idx] = (fitted[idx] ?? 5) + 1;
+    diff -= 1;
+    k += 1;
+  }
+  while (diff < 0) {
+    const idx = fitted.indexOf(Math.max(...fitted));
+    if ((fitted[idx] ?? 5) <= 5) break;
+    fitted[idx] = (fitted[idx] ?? 5) - 1;
+    diff += 1;
+  }
+  return fitted.map((u) => u / 10);
+}
+
 export const Actions = {
   listJobs: defineAction({
     description: "Lists AI video generation jobs, newest first, with playable result URLs.",
@@ -465,6 +616,66 @@ export const Actions = {
         .where(eq(schema.storyboardFrames.id, args.frameId));
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  aiFillProject: defineAction({
+    description:
+      "AI auto-fill: turns the user's one-paragraph idea into a complete eight-step storyboard project (basic params, style, environment, characters, shots, sound, negatives, core idea) in the workspace's existing field structure, validated before returning.",
+    request: z.object({
+      idea: z.string().trim().min(1).max(2000),
+      // 当前工作台设置：想法里没提到的比例/时长/分辨率/帧率沿用这些。
+      ratio: z.string().trim().min(1).max(20).default("16:9"),
+      durationSecs: z.number().min(3).max(180).default(20),
+      resolution: z.string().trim().min(1).max(20).default("1080P"),
+      fps: z.number().int().min(1).max(240).default(30),
+    }),
+    response: z.object({ project: aiProjectSchema }),
+    async handler(ctx, args) {
+      const prompt = [
+        `你是影视分镜提示词工作台的编剧助手。用户用一段话说了他想拍的视频，请把整个八步流程补全成一份完整、可直接拿去生成视频的分镜方案。用户擅长修改、不擅长从零写，所以每一项都要写具体、写满，不要留空，不要写「待定」「可选」「视情况」。`,
+        ``,
+        `用户的想法（原样，核心创意必须保留，不要换成别的故事）：`,
+        `「${args.idea}」`,
+        ``,
+        `当前工作台设置：画幅比例 ${args.ratio}，总时长约 ${args.durationSecs} 秒，分辨率 ${args.resolution}，帧率 ${args.fps} FPS。想法里明确提到的比例、时长、风格、人物数量、对白台词、结尾等必须照办；没提到的沿用当前设置，并按故事需要合理创作补全。`,
+        ``,
+        `补全要求：`,
+        `1. theme（视频主题）：一到三句话讲清这个故事拍什么、怎么发展、怎么收尾，保留用户原意的核心。`,
+        `2. 画面风格 style/color/texture/motion/mood：给出明确的艺术风格、色彩、质感、动态节奏与氛围，写成能指导画面的具体描述，不要只写一个词。`,
+        `3. 场景环境 time/place/weather/light/front/middle/back/layout/world：时间、地点、天气、光照、前景、中景、远景、空间布局、环境动态全部写清，空间关系要能画出来。`,
+        `4. 人物设定 people：想法里有几个人物就逐个写（name/look/clothes/nature/signature，外貌服装要具体到发型、衣着、配饰，方便跨镜头保持一致）；纯风景或纯产品、没有人物时，people 给一条 name 以「视觉主体：」开头的条目，描述画面主体。consistency 写明跨镜头一致性要求（人物数量、外貌、服装、道具、场景等不许变）。`,
+        `5. 分镜脚本 shots：按总时长 durationSecs 拆成 2–12 个镜头，每个镜头 len 是秒数、所有 len 之和必须等于 durationSecs，时间段首尾相接、连续不重叠；重要段落多给时间、过渡段落少给，不要平均切。每个镜头写清 title、size、angle、move、action（谁在做什么、动作先后与速度，写具体可拍）、face（表情情绪；无人物时写情绪如何由画面传递）、change（环境变化）、lines（这一镜头里的对白原文与音效，写明在镜头内什么时刻出现；无对白就写音效）、cut、note（构图/焦距/运镜速度等其他要求）。`,
+        `6. 声音设计 voice/narration/ambient/sound/music/space/sync：人物声音、旁白、环境音、动作音效、背景音乐、声音空间、音画同步全部写清；没有对白或旁白时也要明确写「无人物对白」之类，不要留空。`,
+        `7. 负向提示词 exclude 从给定清单里挑最相关的几项，avoid 补一句针对这个故事的额外限制。负向不要与正向自相矛盾（比如正向要背景音乐，负向就不能选「背景音乐」）。`,
+        `8. 核心创意 message/feeling/conflict/purpose/ending：故事主题、情绪基调、剧情冲突、核心表达、结尾寓意，结尾要回应开头。`,
+        `9. 全部字段互相自洽：风格、场景、人物、镜头、声音、负向、创意讲的是同一个故事，人物外貌服装在各镜头里一致，时间点（第几秒发生什么）在镜头、声音、创意里对得上。`,
+        `10. 除非用户的想法明确要求画面里出现文字，否则不要设计字幕、标志、水印或画面文字。`,
+        `用中文填写所有文本字段。`,
+      ].join("\n");
+      let project: z.infer<typeof aiProjectSchema>;
+      try {
+        project = await ctx.inference.complete(prompt, {
+          schema: aiProjectSchema,
+          timeout_secs: 120,
+        });
+      } catch (e) {
+        // 结构校验失败、超时、额度等问题都如实报，不填半成品。
+        throw new Error(
+          `AI 自动补全失败：${e instanceof Error ? e.message : "未知错误"}。当前草稿没有改动，可以再试一次。`,
+        );
+      }
+      const fitted = fitShotLengths(
+        project.shots.map((s) => s.len),
+        project.durationSecs,
+      );
+      return {
+        project: {
+          ...project,
+          exclude: [...new Set(project.exclude)],
+          shots: project.shots.map((s, i) => ({ ...s, len: fitted[i] ?? s.len })),
+        },
+      };
     },
   }),
 

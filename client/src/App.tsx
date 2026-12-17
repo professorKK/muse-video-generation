@@ -11,11 +11,12 @@ import storyboardTrain2 from "./assets/storyboard-train-2.webp";
 import storyboardTrain3 from "./assets/storyboard-train-3.webp";
 
 type ProjectShot = {
-  title: string; size: string; angle: string; move: string; action: string;
+  title: string; len: number; size: string; angle: string; move: string; action: string;
   face: string; change: string; note: string; image: string;
 };
 type Project = {
-  theme: string; ratio: string; style: string; color: string; texture: string;
+  theme: string; ratio: string; resolution: string; fps: number;
+  style: string; color: string; texture: string;
   motion: string; mood: string; time: string; place: string; weather: string;
   light: string; front: string; middle: string; back: string; layout: string;
   world: string; consistency: string; avoid: string;
@@ -88,6 +89,11 @@ declare global {
     __museGetProject?: () => Project;
     __museShotKeys?: () => string[];
     __museRefreshPreview?: () => void;
+    // AI 自动补全（v1.8.0）：工作台按钮调 __museAiFill 打开 React 弹窗；
+    // 补全中状态同步回按钮，补全结果经 __museApplyProject 填入（可撤销）。
+    __museAiFill?: () => void;
+    __museSetAiFillBusy?: (busy: boolean) => void;
+    __museApplyProject?: (project: unknown) => boolean;
   }
 }
 
@@ -115,11 +121,218 @@ function waitedText(iso: string, now: number): string {
   return `已等 ${Math.floor(secs / 3600)} 小时 ${Math.floor((secs % 3600) / 60)} 分`;
 }
 
+// 放大播放（v1.7.2，KK 要求）：空间嵌在宿主 iframe 里、未授予 fullscreen
+// 权限时，浏览器会把原生播放器的全屏键置灰。给 Demo 与每条已完成成片加
+// 明确的「放大播放」按钮，KK 点击时直接调用浏览器全屏权限
+// video.requestFullscreen()（iOS 用 webkitEnterFullscreen）；被拒或
+// fullscreenEnabled 为 false 时，自动改用页面内全屏遮罩放大播放，
+// 打开/关闭都同步播放进度与状态，不丢进度。
+type EnlargedVideo = {
+  src: string;
+  title: string;
+  inline: HTMLVideoElement | null;
+};
+
+function requestEnlarged(
+  video: HTMLVideoElement | null,
+  openOverlay: () => void,
+): void {
+  if (!video) {
+    openOverlay();
+    return;
+  }
+  const v = video as HTMLVideoElement & {
+    webkitRequestFullscreen?: () => void;
+    webkitEnterFullscreen?: () => void;
+  };
+  // 先直接调用浏览器全屏权限（KK 的点击就是用户手势）。
+  if (document.fullscreenEnabled) {
+    const request = (v.requestFullscreen ?? v.webkitRequestFullscreen)?.bind(v);
+    if (request) {
+      let settled = false;
+      const onError = () => {
+        if (!settled) {
+          settled = true;
+          openOverlay();
+        }
+      };
+      const clearErrorListener = () =>
+        document.removeEventListener("fullscreenerror", onError);
+      document.addEventListener("fullscreenerror", onError, { once: true });
+      try {
+        const result = request() as unknown as Promise<void> | undefined;
+        if (result && typeof result.then === "function") {
+          result.then(
+            () => {
+              settled = true;
+              clearErrorListener();
+            },
+            () => {
+              clearErrorListener();
+              onError();
+            },
+          );
+        } else {
+          // 老浏览器 requestFullscreen 无 Promise：等 fullscreenchange 确认，
+          // 超时仍未进入全屏就遮罩兜底。
+          const onChange = () => {
+            if (document.fullscreenElement) {
+              settled = true;
+              clearErrorListener();
+              document.removeEventListener("fullscreenchange", onChange);
+            }
+          };
+          document.addEventListener("fullscreenchange", onChange);
+          window.setTimeout(() => {
+            document.removeEventListener("fullscreenchange", onChange);
+            clearErrorListener();
+            if (!document.fullscreenElement) onError();
+          }, 1200);
+        }
+      } catch {
+        clearErrorListener();
+        onError();
+      }
+      return;
+    }
+  }
+  // iOS Safari 没有标准 requestFullscreen、fullscreenEnabled 为 false，
+  // 用 video 自己的 webkitEnterFullscreen 申请原生全屏。
+  if (typeof v.webkitEnterFullscreen === "function") {
+    try {
+      v.webkitEnterFullscreen();
+      return;
+    } catch {
+      // 落到下面的遮罩兜底
+    }
+  }
+  // 宿主 iframe 未授予 fullscreen 权限等情况：页面内遮罩放大。
+  openOverlay();
+}
+
+// 页面内全屏遮罩：fixed 铺满、黑底、object-fit contain，关闭按钮 + Esc 关闭。
+// 打开时接管内嵌播放器的进度/音量/播放状态并暂停它（避免双声），
+// 关闭时把进度与状态同步回内嵌播放器。
+function EnlargedPlayer({
+  enlarged,
+  onClose,
+}: {
+  enlarged: EnlargedVideo;
+  onClose: () => void;
+}) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const closeRef = useRef<() => void>(() => {});
+  const close = () => {
+    const v = videoRef.current;
+    const inline = enlarged.inline;
+    if (v && inline && inline.isConnected) {
+      try {
+        inline.currentTime = v.currentTime;
+      } catch {
+        // 内嵌播放器元数据未就绪时忽略，不阻塞关闭
+      }
+      inline.muted = v.muted;
+      inline.volume = v.volume;
+      inline.playbackRate = v.playbackRate;
+      if (!v.paused && !v.ended) void inline.play().catch(() => {});
+      else inline.pause();
+    }
+    onClose();
+  };
+  closeRef.current = close;
+
+  useEffect(() => {
+    const v = videoRef.current;
+    const inline = enlarged.inline;
+    if (v && inline) {
+      const resumeAt = inline.currentTime;
+      const wasPlaying = !inline.paused && !inline.ended;
+      v.muted = inline.muted;
+      v.volume = inline.volume;
+      v.playbackRate = inline.playbackRate;
+      inline.pause();
+      const apply = () => {
+        try {
+          v.currentTime = resumeAt;
+        } catch {
+          // 元数据刚就绪时个别浏览器仍可能拒绝 seek，忽略即可
+        }
+        if (wasPlaying) void v.play().catch(() => {});
+      };
+      if (v.readyState >= 1) apply();
+      else v.addEventListener("loadedmetadata", apply, { once: true });
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeRef.current();
+    };
+    document.addEventListener("keydown", onKey);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.body.style.overflow = prevOverflow;
+    };
+    // 只在遮罩打开时接管一次播放状态
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  return createPortal(
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`${enlarged.title} 放大播放`}
+      style={{ position: "fixed", inset: 0, zIndex: 9999, background: "#000" }}
+    >
+      <video
+        ref={videoRef}
+        src={enlarged.src}
+        controls
+        playsInline
+        preload="auto"
+        aria-label={`${enlarged.title} 视频（放大播放）`}
+        style={{
+          width: "100%",
+          height: "100%",
+          objectFit: "contain",
+          background: "#000",
+          display: "block",
+        }}
+      />
+      <button
+        type="button"
+        onClick={close}
+        aria-label="关闭放大播放"
+        style={{
+          position: "absolute",
+          top: "calc(12px + env(safe-area-inset-top, 0px))",
+          right: 12,
+          minHeight: 40,
+          padding: "0 16px",
+          borderRadius: 999,
+          border: "1px solid rgba(255,255,255,.35)",
+          background: "rgba(0,0,0,.55)",
+          color: "#fff",
+          fontSize: 14,
+          cursor: "pointer",
+        }}
+      >
+        关闭 ✕
+      </button>
+    </div>,
+    document.body,
+  );
+}
+
 export function App() {
   const queryClient = useQueryClient();
   const [mount, setMount] = useState<HTMLElement | null>(null);
   const [sbMount, setSbMount] = useState<HTMLElement | null>(null);
   const [notice, setNotice] = useState("");
+  // 放大播放遮罩（原生全屏被拒时的兜底，见 requestEnlarged）。
+  const [enlarged, setEnlarged] = useState<EnlargedVideo | null>(null);
+  const demoVideoRef = useRef<HTMLVideoElement | null>(null);
+  const enlarge = (video: HTMLVideoElement | null, src: string, title: string) =>
+    requestEnlarged(video, () => setEnlarged({ src, title, inline: video }));
   const startedRef = useRef(false);
   const hostRef = useRef<HTMLDivElement | null>(null);
 
@@ -312,6 +525,57 @@ export function App() {
     onError: (e) => setSbNotice(`提交失败：${e instanceof Error ? e.message : "请稍后再试"}`),
   });
 
+  // AI 自动补全（v1.8.0，KK 要求）：第 01 步「找灵感」右手边的按钮打开
+  // 这个弹窗，用户用一段话说想法，服务端把八步流程全部补全后填入现有
+  // 字段（覆盖当前草稿，填入作为一步可撤销），用户再在此基础上修改。
+  const [aiOpen, setAiOpen] = useState(false);
+  const [aiIdea, setAiIdea] = useState("");
+  const [aiError, setAiError] = useState("");
+  const aiFill = useMutation({
+    mutationFn: (idea: string) => {
+      const total = (project?.shots ?? []).reduce((n, s) => n + (s.len || 0), 0);
+      return api.aiFillProject({
+        idea,
+        ratio: project?.ratio || "16:9",
+        durationSecs: Math.min(180, Math.max(3, Math.round(total * 10) / 10 || 20)),
+        resolution: project?.resolution || "1080P",
+        fps: project?.fps || 30,
+      });
+    },
+    onSuccess: (data) => {
+      const applied = window.__museApplyProject?.(data.project) ?? false;
+      if (applied) {
+        setAiError("");
+        setAiOpen(false);
+      } else {
+        setAiError("补全结果没能填入工作台，当前草稿未改动，请再试一次。");
+      }
+    },
+    onError: (e) =>
+      setAiError(e instanceof Error ? e.message : "AI 自动补全失败，请稍后再试。"),
+  });
+  const openAiFill = () => {
+    if (aiFill.isPending) return;
+    // 预填当前主题：用户多半已经把想法写在主题框里，确认或改一句即可。
+    setAiIdea((prev) => prev || (project?.theme ?? "").slice(0, 2000));
+    setAiError("");
+    setAiOpen(true);
+  };
+  const openAiFillRef = useRef(openAiFill);
+  openAiFillRef.current = openAiFill;
+  useEffect(() => {
+    window.__museSetAiFillBusy?.(aiFill.isPending);
+  }, [aiFill.isPending]);
+  const submitAiFill = () => {
+    const idea = aiIdea.trim();
+    if (!idea) {
+      setAiError("先用一句话说说你想拍什么，再点开始补全。");
+      return;
+    }
+    setAiError("");
+    aiFill.mutate(idea);
+  };
+
   // 挂载原版工作台：样式 + 结构 + 脚本，只跑一次。
   useEffect(() => {
     if (startedRef.current) return;
@@ -362,6 +626,8 @@ export function App() {
         });
     };
 
+    window.__museAiFill = () => openAiFillRef.current();
+
     const style = document.createElement("style");
     style.textContent =
       ORIGINAL_CSS +
@@ -372,7 +638,8 @@ export function App() {
       ".muse-progress{height:4px;border-radius:2px;background:#2a2a2f;overflow:hidden}" +
       ".muse-progress>div{height:100%;width:38%;border-radius:2px;background:#ff8055;animation:museSlide 1.4s ease-in-out infinite}" +
       "@keyframes museSlide{0%{transform:translateX(-110%)}100%{transform:translateX(280%)}}" +
-      "@media(prefers-reduced-motion:reduce){.muse-dot-gen,.muse-progress>div{animation:none}}";
+      "@media(prefers-reduced-motion:reduce){.muse-dot-gen,.muse-progress>div{animation:none}}" +
+      "@media(max-width:480px){.topicfoot{gap:6px}.topicfoot .btn{padding:0 10px}.topicfoot #count{font-size:11px}}";
     document.head.appendChild(style);
 
     window.__museBuiltinFrames = [storyboardTrain1, storyboardTrain2, storyboardTrain3];
@@ -427,6 +694,7 @@ export function App() {
             <small>{demo.ratio}</small>
           </div>
           <video
+            ref={demoVideoRef}
             src={demo.resultUrl ?? undefined}
             controls
             playsInline
@@ -441,6 +709,35 @@ export function App() {
               border: "1px solid #303037",
             }}
           />
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn hot compact"
+              style={{ minHeight: 38, padding: "0 16px", fontSize: 14, fontWeight: 700 }}
+              aria-label={`放大播放 ${demoTitle(demo.prompt)}`}
+              onClick={() => {
+                if (demo.resultUrl)
+                  enlarge(demoVideoRef.current, demo.resultUrl, demoTitle(demo.prompt));
+              }}
+            >
+              放大播放
+            </button>
+            <a
+              className="btn compact"
+              style={{
+                minHeight: 38,
+                padding: "0 16px",
+                fontSize: 14,
+                display: "inline-flex",
+                alignItems: "center",
+              }}
+              href={demo.resultUrl ?? undefined}
+              download={`muse视频-demo-${demo.id}.mp4`}
+              aria-label={`下载视频 ${demoTitle(demo.prompt)}`}
+            >
+              下载视频
+            </a>
+          </div>
         </div>
       ) : null}
       <div className="spread panelhead">
@@ -488,6 +785,9 @@ export function App() {
               );
           }}
           retrying={generate.isPending}
+          onEnlarge={(video) => {
+            if (job.resultUrl) enlarge(video, job.resultUrl, `成片 ${job.id}`);
+          }}
         />
       ))}
     </section>
@@ -705,7 +1005,190 @@ export function App() {
       <div ref={hostRef} />
       {sbMount ? createPortal(sbPanel, sbMount) : null}
       {mount ? createPortal(panel, mount) : null}
+      {enlarged ? (
+        <EnlargedPlayer enlarged={enlarged} onClose={() => setEnlarged(null)} />
+      ) : null}
+      {aiOpen ? (
+        <AiFillDialog
+          idea={aiIdea}
+          onIdeaChange={setAiIdea}
+          error={aiError}
+          pending={aiFill.isPending}
+          onSubmit={submitAiFill}
+          onClose={() => setAiOpen(false)}
+        />
+      ) : null}
     </>
+  );
+}
+
+// AI 自动补全弹窗：一段话输入 + 覆盖提醒（补全后可撤销）+ 真实状态
+// （补全中进度、失败原因可重试）。补全中可以先关闭弹窗，完成后自动填入
+// 并由工作台 toast 提示（含撤销按钮）。
+function AiFillDialog({
+  idea,
+  onIdeaChange,
+  error,
+  pending,
+  onSubmit,
+  onClose,
+}: {
+  idea: string;
+  onIdeaChange: (v: string) => void;
+  error: string;
+  pending: boolean;
+  onSubmit: () => void;
+  onClose: () => void;
+}) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  return createPortal(
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="AI 自动补全"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 9998,
+        background: "rgba(0,0,0,.62)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: 16,
+      }}
+    >
+      <div
+        style={{
+          width: "100%",
+          maxWidth: 560,
+          maxHeight: "88vh",
+          overflowY: "auto",
+          background: "#1b1b1f",
+          border: "1px solid #36363d",
+          borderRadius: 16,
+          padding: 20,
+          display: "flex",
+          flexDirection: "column",
+          gap: 12,
+          color: "#f5f4f2",
+          boxShadow: "0 18px 50px rgba(0,0,0,.55)",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <h2 style={{ fontSize: 18, margin: 0, flex: 1 }}>AI 自动补全</h2>
+          <button
+            type="button"
+            className="btn ghost compact"
+            aria-label="关闭 AI 自动补全"
+            onClick={onClose}
+            style={{ minHeight: 34, width: 34, padding: 0, fontSize: 16 }}
+          >
+            ×
+          </button>
+        </div>
+        <p style={{ margin: 0, fontSize: 14, lineHeight: 1.65, color: "#c9c9d1" }}>
+          用一段话说说你想拍什么，AI 会把八个步骤全部补全：基础参数、画面风格、场景环境、人物设定、分镜脚本、声音设计、负向提示词、核心创意。补全后你再在此基础上修改就行。
+        </p>
+        <label
+          htmlFor="aiFillIdea"
+          style={{ fontSize: 14, fontWeight: 600 }}
+        >
+          你的想法
+        </label>
+        <textarea
+          id="aiFillIdea"
+          value={idea}
+          onChange={(e) => onIdeaChange(e.target.value)}
+          rows={5}
+          maxLength={2000}
+          autoFocus
+          disabled={pending}
+          placeholder="例如：一只夜班送信的猫，穿过霓虹小巷，把一封迟到十年的信交到收件人手中，20 秒竖屏，温暖治愈。"
+          aria-label="你的想法"
+          style={{
+            width: "100%",
+            boxSizing: "border-box",
+            background: "#141417",
+            border: "1px solid #36363d",
+            borderRadius: 10,
+            padding: "10px 12px",
+            color: "#f5f4f2",
+            fontSize: 15,
+            lineHeight: 1.6,
+            resize: "vertical",
+          }}
+        />
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            gap: 8,
+            fontSize: 12.5,
+            color: "#aaaab3",
+          }}
+        >
+          <span>补全会覆盖当前草稿，填入后可点「撤销」恢复。</span>
+          <span className="mono" style={{ flex: "none" }}>
+            {idea.length} / 2000
+          </span>
+        </div>
+        {pending ? (
+          <>
+            <div className="muse-progress" role="progressbar" aria-label="AI 补全中">
+              <div />
+            </div>
+            <p role="status" style={{ margin: 0, fontSize: 14, color: "#ffb59d" }}>
+              AI 正在补全八个步骤，通常需要几十秒。可以先关闭弹窗，补全完会自动填入。
+            </p>
+          </>
+        ) : null}
+        {error ? (
+          <p
+            role="alert"
+            style={{
+              margin: 0,
+              fontSize: 14,
+              lineHeight: 1.6,
+              color: "#ff9d8a",
+              overflowWrap: "anywhere",
+            }}
+          >
+            {error}
+          </p>
+        ) : null}
+        <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn outline"
+            onClick={onClose}
+            style={{ minHeight: 44, padding: "0 18px", fontSize: 15 }}
+          >
+            {pending ? "先关闭" : "取消"}
+          </button>
+          <button
+            type="button"
+            className="btn hot"
+            onClick={onSubmit}
+            disabled={pending}
+            aria-label="开始补全"
+            style={{ minHeight: 44, padding: "0 22px", fontSize: 15, fontWeight: 700 }}
+          >
+            {pending ? "AI 补全中…" : error ? "重新补全" : "开始补全"}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -715,14 +1198,17 @@ function JobCard({
   onDelete,
   onRetry,
   retrying,
+  onEnlarge,
 }: {
   job: Job;
   now: number;
   onDelete: () => void;
   onRetry: () => void;
   retrying: boolean;
+  onEnlarge: (video: HTMLVideoElement | null) => void;
 }) {
   const [confirming, setConfirming] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const meta = `${job.ratio} · 约 ${Math.round(job.durationSecs)} 秒 · ${
     job.storyboardRefCount > 0 ? `带分镜图 ×${job.storyboardRefCount}` : "纯文字"
   }`;
@@ -831,6 +1317,7 @@ function JobCard({
       {job.status === "done" && job.resultUrl && !job.isDemo ? (
         <>
           <video
+            ref={videoRef}
             src={job.resultUrl}
             controls
             playsInline
@@ -838,9 +1325,25 @@ function JobCard({
             aria-label={`成片 ${job.id}`}
             style={{ width: "100%", borderRadius: 9, background: "#000" }}
           />
-          <div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn hot compact"
+              style={{ minHeight: 38, padding: "0 16px", fontSize: 14, fontWeight: 700 }}
+              aria-label={`放大播放成片 ${job.id}`}
+              onClick={() => onEnlarge(videoRef.current)}
+            >
+              放大播放
+            </button>
             <a
               className="btn compact"
+              style={{
+                minHeight: 38,
+                padding: "0 16px",
+                fontSize: 14,
+                display: "inline-flex",
+                alignItems: "center",
+              }}
               href={job.resultUrl}
               download={`muse视频-${job.id}.mp4`}
               aria-label={`下载成片 ${job.id}`}
