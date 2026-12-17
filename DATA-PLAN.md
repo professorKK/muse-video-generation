@@ -1,0 +1,34 @@
+# Data Plan（脱敏版，随复刻包分发）
+
+## Context provenance
+- 作者要求：按上传的原版 HTML「映序·结构化影视分镜提示词工作台」复刻，新空间名称「Muse视频生成」，加上作者和版本号（顶栏「作者 kk · v1.1.1」，橙色加粗）。
+- 作者要求：篝火示例补故事主题「无脑跟风AI，别人说什么就信什么」，并实现真生成视频功能，用工作台生成的提示词。
+- 作者要求：网页顶栏 logo 用 Muse 吉祥物 Jolly。
+- 教训：静态版无法调用视频生成，故重建为 TypeScript 服务端版；额度错误如实显示，不假装成功；本地分镜预演与真生成分开命名。
+
+## Tested sources
+### 原版 HTML 文件
+**Used by**: 客户端工作台（样式/结构/脚本原样嵌入，改品牌、示例故事主题、生成按钮接线）
+**Sample output**: title「映序 · 结构化影视分镜提示词工作台」；篝火示例 sample(1) 主题为原始人膜拜 AI、四堆篝火，故事主题（message）原为空；原版生成按钮只调本地预演 `preview()`；完整提示词由 `txt(d,0)` 生成。
+**Processing**: 提取 style/body/script 生成 `client/src/original.ts` 与 `client/src/original-script.ts`；补丁：品牌改「Muse视频生成」、顶栏加作者与版本号、sample(1) 加 message「无脑跟风AI，别人说什么就信什么」、generate 动作改调 `window.__museGenerateVideo` 把提示词+比例+总时长交给 React、另加「本地分镜预演」按钮保留原 preview()、预演说明文案写明不是 AI 成片。原版 HTML 随包放在 `original/映序原版.html`。
+
+### 视频生成接入方式
+**Used by**: server actions generateVideo / completeVideoJob / failVideoJob / listJobs / deleteJob
+**Sample output**: 视频走 `ctx.agent.spawnTask(message, { expectsAction: 'completeVideoJob', dedupeKey })`，后台 agent 用 `media.generate_video` 生成后以 `dataBase64: {"$file": 路径}` 回调 completeVideoJob 存 blobs；失败回调 failVideoJob 写中文原因；同步媒体工具只出图片，不用于视频。
+**Processing**: jobs 表存 prompt/ratio/duration/status/resultBlobKey/error/taskId；spawn 指令要求原样使用工作台提示词、按比例与时长生成、最多 1 条、失败（含额度耗尽）如实回调原因；成片存 blobs，listJobs 返回播放 URL，刷新保留，可下载/删除。
+
+### 顶栏 logo：Muse 吉祥物 Jolly（v1.1.1）
+**Used by**: 顶栏 .brand logo（App.tsx 挂载后把原版橙色几何 SVG 换成 img）
+**Processing**: 取 Jolly 形象图，裁头部方形、抠透明底、缩到 256×256 存 `client/src/assets/jolly-logo.webp` 自有字节渲染；桌面 38px、手机 26px。版本号 v1.1.0 → v1.1.1。
+
+## Long-term data behavior
+- **Refresh policy**: 无外部数据刷新；生成中任务由客户端轮询 listJobs（约 5 秒）直到 done/failed。
+- **Growth**: 每次点生成新增一条 job；用户可删除成片记录与文件。
+- **Ordering**: 成片列表按 id 倒序（最新在前）。
+- **Time semantics**: created_at 为创建时刻，页面按本地时间显示。
+
+## Rejected approaches
+- **Tried**: 静态页直接生成视频
+  **Why rejected**: 静态版无法调用视频生成，已删除重建为服务端版。
+- **Tried**: 同步媒体工具出视频
+  **Why rejected**: 该工具只出图片；视频须经 spawnTask + media.generate_video + 回调回存。
