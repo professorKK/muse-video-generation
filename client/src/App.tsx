@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { bytesToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
 import { ORIGINAL_CSS, ORIGINAL_HTML } from "./original";
 import { startWorkbench } from "./original-script";
@@ -46,6 +47,37 @@ function framePrompt(d: Project, s: ProjectShot, i: number): string {
 }
 
 type Job = ApiResponse<typeof api, "listJobs">["jobs"][number];
+
+type StoryboardRef = {
+  shotIndex: number;
+  title: string;
+  mimeType: "image/webp" | "image/png" | "image/jpeg" | "image/gif";
+  dataBase64: string;
+};
+
+const REF_MIMES = ["image/webp", "image/png", "image/jpeg", "image/gif"] as const;
+const MAX_REFS = 12;
+
+async function fetchAsRef(
+  shotIndex: number,
+  title: string,
+  url: string,
+): Promise<StoryboardRef> {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`镜头 ${shotIndex + 1} 的分镜图读取失败（${res.status}）`);
+  const blob = await res.blob();
+  const mime = (REF_MIMES as readonly string[]).includes(blob.type)
+    ? (blob.type as StoryboardRef["mimeType"])
+    : url.startsWith("data:image/png")
+      ? "image/png"
+      : url.startsWith("data:image/jpeg")
+        ? "image/jpeg"
+        : url.startsWith("data:image/gif")
+          ? "image/gif"
+          : "image/webp";
+  const buf = new Uint8Array(await blob.arrayBuffer());
+  return { shotIndex, title, mimeType: mime, dataBase64: bytesToBase64(buf) };
+}
 
 declare global {
   interface Window {
@@ -101,8 +133,12 @@ export function App() {
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["jobs"] });
 
   const generate = useMutation({
-    mutationFn: (args: { prompt: string; ratio: string; durationSecs: number }) =>
-      api.generateVideo(args),
+    mutationFn: (args: {
+      prompt: string;
+      ratio: string;
+      durationSecs: number;
+      storyboardRefs: StoryboardRef[];
+    }) => api.generateVideo(args),
     onSuccess: () => {
       setNotice("");
       invalidate();
@@ -121,8 +157,12 @@ export function App() {
   // 分镜图：轮询工作台当前项目（镜头内容变了 shot_key 就变），按 key 查已生成的分镜图。
   const [project, setProject] = useState<Project | null>(null);
   const [shotKeys, setShotKeys] = useState<string[]>([]);
+  // 分镜图区挂在第 05 步「分镜脚本」下方（#form 之后），只在该步显示。
+  const [onStoryboardStep, setOnStoryboardStep] = useState(false);
   useEffect(() => {
     const tick = () => {
+      const stepNum = document.querySelector(".stepNum")?.textContent?.trim();
+      setOnStoryboardStep((prev) => (prev === (stepNum === "05") ? prev : stepNum === "05"));
       const keys = window.__museShotKeys?.() ?? [];
       setShotKeys((prev) => (prev.join("|") === keys.join("|") ? prev : keys));
       const proj = window.__museGetProject?.() ?? null;
@@ -145,6 +185,103 @@ export function App() {
   const frames = storyboard.data?.frames ?? [];
   const frameByKey = new Map(frames.map((f) => [f.shotKey, f]));
 
+  // 逐图开关（v1.7.0，KK 要求）：每张分镜图单独控制生成视频时带不带入。
+  // 默认值（v1.7.1，KK 纠正）：只有默认火车 Demo 的三张内置分镜图默认关、
+  // 不带入，KK 需要时自己打开哪张带哪张；KK 自己生成的分镜图、手动参考图
+  // 以及其他示例一律默认开。手动切换过的选择按 shotKey+来源记在本机，
+  // 打开 Demo 内置图后刷新仍记住。
+  const [refChoice, setRefChoice] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem("museStoryboardRefChoice");
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          const out: Record<string, boolean> = {};
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (typeof v === "boolean") out[k] = v;
+          }
+          return out;
+        }
+        return {};
+      }
+      // 一次性迁移 v1.7.0 的 museStoryboardRefOff：它只存「关掉」的 key，
+      // 当时的默认开是隐含的、不迁移，所以 Demo 内置图不会被旧记录带成开；
+      // 旧的关掉选择按用户图保留（Demo 内置图本来就默认关，不受影响）。
+      const legacyRaw = localStorage.getItem("museStoryboardRefOff");
+      const legacy: unknown = legacyRaw ? JSON.parse(legacyRaw) : {};
+      const migrated: Record<string, boolean> = {};
+      if (legacy && typeof legacy === "object") {
+        for (const [k, v] of Object.entries(legacy as Record<string, unknown>)) {
+          if (v === true) migrated[`${k}:user`] = false;
+        }
+      }
+      return migrated;
+    } catch {
+      return {};
+    }
+  });
+  // 当前镜头实际用的图是不是 Demo 自带的图：数据库里已存的 Demo 分镜图
+  // （isDemo 标记，迁移时按火车 Demo 提示词标上）或无已生成图时轮到的
+  // 内置图。KK 自己重新生成后标记清掉、换手动参考图也不算 Demo 图，
+  // 都按自生成图默认开；只有 Demo 自带图默认关。
+  const isDemoFrame = (i: number) => {
+    const s = project?.shots[i];
+    if (!s || s.image) return false;
+    const f = frameByKey.get(shotKeys[i] ?? "");
+    if (f?.status === "done" && f.imageUrl) return f.isDemo;
+    if (f?.status === "generating" && !f.isDemo) return false;
+    return /^火车窗外/.test(project?.theme ?? "") && i < 3;
+  };
+  const refChoiceKey = (i: number) =>
+    `${shotKeys[i] ?? ""}:${isDemoFrame(i) ? "demo" : "user"}`;
+  const isRefOn = (i: number) => {
+    const key = shotKeys[i] ?? "";
+    if (!key) return true;
+    const choice = refChoice[refChoiceKey(i)];
+    if (typeof choice === "boolean") return choice;
+    return !isDemoFrame(i);
+  };
+  const toggleRef = (i: number) => {
+    const key = shotKeys[i] ?? "";
+    if (!key) return;
+    const choiceKey = refChoiceKey(i);
+    const nextValue = !isRefOn(i);
+    setRefChoice((prev) => {
+      const next = { ...prev, [choiceKey]: nextValue };
+      try {
+        localStorage.setItem("museStoryboardRefChoice", JSON.stringify(next));
+      } catch {
+        // 本机存储不可用时本次会话内仍生效
+      }
+      return next;
+    });
+  };
+
+  // 带入规则：开关开着的分镜图带入视频生成当参考（自生成图默认开、
+  // Demo 内置图默认关，见上），一张都不带时只传文字。
+  // 每镜头取图优先级与本地预演一致：手动参考图 > 已生成分镜图 > 火车示例内置图。
+  const collectStoryboardRefs = async (): Promise<StoryboardRef[]> => {
+    const shots = project?.shots ?? [];
+    const isTrain = /^火车窗外/.test(project?.theme ?? "");
+    const builtin = [storyboardTrain1, storyboardTrain2, storyboardTrain3];
+    const sources: { shotIndex: number; title: string; url: string }[] = [];
+    shots.forEach((s, i) => {
+      if (!isRefOn(i)) return; // 这张图被 KK 关掉了带入，不上传
+      const f = frameByKey.get(shotKeys[i] ?? "");
+      const url =
+        s.image ||
+        (f?.status === "done" && f.imageUrl ? f.imageUrl : "") ||
+        (isTrain && i < 3 ? (builtin[i] ?? "") : "");
+      if (url) sources.push({ shotIndex: i, title: s.title ?? "", url });
+    });
+    return Promise.all(
+      sources.slice(0, MAX_REFS).map((s) => fetchAsRef(s.shotIndex, s.title, s.url)),
+    );
+  };
+  const collectRef = useRef(collectStoryboardRefs);
+  collectRef.current = collectStoryboardRefs;
+  const submittingRef = useRef(false);
+
   useEffect(() => {
     const map: Record<string, string> = {};
     for (const f of frames) if (f.status === "done" && f.imageUrl) map[f.shotKey] = f.imageUrl;
@@ -154,6 +291,8 @@ export function App() {
   }, [storyboard.data]);
 
   const [sbNotice, setSbNotice] = useState("");
+  // 分镜图用得少（v1.7.0，KK 要求）：默认折叠成一行标题，点开才展开生成区。
+  const [sbOpen, setSbOpen] = useState(false);
   const genStoryboard = useMutation({
     mutationFn: (indices: number[]) => {
       if (!project) throw new Error("工作台还没准备好");
@@ -200,12 +339,27 @@ export function App() {
         setNotice("提示词是空的，先写主题或载入示例。");
         return;
       }
-      if (generateRef.current.isPending) {
+      if (generateRef.current.isPending || submittingRef.current) {
         setNotice("正在提交，稍等一下。");
         return;
       }
+      submittingRef.current = true;
       setNotice("正在提交生成…");
-      generateRef.current.mutate({ prompt: text, ratio, durationSecs });
+      // 已有分镜图自动带入参考；读取失败就如实提示并停下，不静默丢图。
+      collectRef
+        .current()
+        .then((storyboardRefs) => {
+          generateRef.current.mutate(
+            { prompt: text, ratio, durationSecs, storyboardRefs },
+            { onSettled: () => (submittingRef.current = false) },
+          );
+        })
+        .catch((e) => {
+          submittingRef.current = false;
+          setNotice(
+            `分镜图读取失败，本次没有提交：${e instanceof Error ? e.message : "请稍后再试"}`,
+          );
+        });
     };
 
     const style = document.createElement("style");
@@ -244,6 +398,26 @@ export function App() {
     return () => clearInterval(t);
   }, [hasGenerating]);
 
+  const shotHasImage = (s: ProjectShot, i: number) => {
+    if (s.image) return true;
+    const f = frameByKey.get(shotKeys[i] ?? "");
+    if (f?.status === "done" && f.imageUrl) return true;
+    return /^火车窗外/.test(project?.theme ?? "") && i < 3;
+  };
+  const availableRefs = (project?.shots ?? []).filter(shotHasImage).length;
+  // 实际将带入的张数：有图且开关开着的（逐图开关，默认开）。
+  const includedRefs = (project?.shots ?? []).filter(
+    (s, i) => shotHasImage(s, i) && isRefOn(i),
+  ).length;
+  const refStatusText =
+    availableRefs === 0
+      ? "还没有分镜图，生成视频只传文字"
+      : includedRefs === 0
+        ? `已有 ${availableRefs} 张分镜图，带入 0 张，生成视频只传文字`
+        : includedRefs < availableRefs
+          ? `已有 ${availableRefs} 张分镜图，带入 ${includedRefs} 张（其余已关掉），点「生成视频」会自动带入参考${includedRefs > MAX_REFS ? `（最多带 ${MAX_REFS} 张）` : ""}`
+          : `已有 ${availableRefs} 张分镜图，点「生成视频」会自动带入参考${availableRefs > MAX_REFS ? `（最多带 ${MAX_REFS} 张）` : ""}`;
+
   const panel = (
     <section aria-label="AI 成片" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       {demo ? (
@@ -272,6 +446,9 @@ export function App() {
       <div className="spread panelhead">
         <h2>AI 成片</h2>
       </div>
+      <small role="status" style={{ color: "#aaaab3", fontSize: 12.5 }}>
+        {refStatusText}
+      </small>
       {notice ? (
         <p role="status" style={{ fontSize: 13, color: "#ffb59d", margin: 0 }}>
           {notice}
@@ -293,13 +470,23 @@ export function App() {
           job={job}
           now={now}
           onDelete={() => remove.mutate(job.id)}
-          onRetry={() =>
-            generate.mutate({
-              prompt: job.prompt,
-              ratio: job.ratio,
-              durationSecs: job.durationSecs,
-            })
-          }
+          onRetry={() => {
+            // 重新生成同样走自动规则：当前有分镜图就自动带入。
+            collectStoryboardRefs()
+              .then((storyboardRefs) =>
+                generate.mutate({
+                  prompt: job.prompt,
+                  ratio: job.ratio,
+                  durationSecs: job.durationSecs,
+                  storyboardRefs,
+                }),
+              )
+              .catch((e) =>
+                setNotice(
+                  `分镜图读取失败，本次没有提交：${e instanceof Error ? e.message : "请稍后再试"}`,
+                ),
+              );
+          }}
           retrying={generate.isPending}
         />
       ))}
@@ -319,67 +506,199 @@ export function App() {
   });
   const doneCount = shotState.filter((x) => x === "已生成" || x === "参考图").length;
   const genCount = shotState.filter((x) => x === "生成中").length;
-  const failFrame = frames.find((f) => f.status === "failed");
   const missing = shots.map((_, i) => i).filter((i) => shotState[i] === "未生成" || shotState[i] === "失败");
-  const sbPanel = (
-    <section aria-label="分镜图" style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-        <button
-          type="button"
-          className="btn outline compact"
-          style={{ flex: 1, height: 38 }}
-          disabled={!shots.length || genStoryboard.isPending || genCount > 0}
-          onClick={() => genStoryboard.mutate(missing.length ? missing : shots.map((_, i) => i))}
+  const builtinFrames = [storyboardTrain1, storyboardTrain2, storyboardTrain3];
+  const shotThumb = shots.map((s, i) => {
+    if (s.image) return s.image;
+    const f = frameByKey.get(shotKeys[i] ?? "");
+    if (f?.status === "done" && f.imageUrl) return f.imageUrl;
+    if (isTrainDemo && i < 3) return builtinFrames[i] ?? "";
+    return "";
+  });
+  const statusColor = (st: string) =>
+    st === "失败" ? "#ff9d8a" : st === "生成中" ? "#ffb59d" : st === "未生成" ? "#aaaab3" : "#4ade80";
+  // 折叠标题行也要看得出状态：生成中 / 已有几张会自动带入 / 未生成。
+  const sbTitle =
+    genCount > 0
+      ? `分镜图（可选）· 生成中…（${genCount} 个）`
+      : availableRefs === 0
+        ? "分镜图（可选）· 未生成"
+        : includedRefs === 0
+          ? `分镜图（可选）· 已有 ${availableRefs} 张，带入 0 张，只传文字`
+          : includedRefs < availableRefs
+            ? `分镜图（可选）· 已有 ${availableRefs} 张，带入 ${includedRefs} 张`
+            : `分镜图（可选）· 已有 ${availableRefs} 张，生成视频会自动带入`;
+  const sbPanel = onStoryboardStep ? (
+    <section
+      aria-label="分镜图"
+      style={{
+        display: "flex", flexDirection: "column", gap: 10, marginTop: 18,
+        border: "1px solid #303037", borderRadius: 14, background: "#17171a",
+        padding: sbOpen ? 14 : "4px 14px",
+      }}
+    >
+      <button
+        type="button"
+        aria-expanded={sbOpen}
+        aria-label={sbOpen ? "收起分镜图" : "展开分镜图"}
+        onClick={() => setSbOpen((v) => !v)}
+        style={{
+          display: "flex", alignItems: "center", gap: 8, width: "100%",
+          minHeight: 44, padding: 0, background: "none", border: "none",
+          color: "inherit", font: "inherit", textAlign: "left", cursor: "pointer",
+        }}
+      >
+        <span
+          aria-hidden="true"
+          style={{
+            flex: "none", color: "#ff9069", fontSize: 14, lineHeight: 1,
+            transform: sbOpen ? "rotate(90deg)" : "none",
+            transition: "transform .15s ease",
+          }}
         >
-          {genStoryboard.isPending
-            ? "正在提交…"
-            : genCount > 0
-              ? "分镜图生成中…"
-              : missing.length
-                ? `生成分镜图（${missing.length} 个镜头）`
-                : "重新生成分镜图"}
-        </button>
-      </div>
-      <small role="status" style={{ color: "#aaaab3" }}>
-        分镜图 {doneCount}/{shots.length}
-        {genCount ? ` · ${genCount} 个生成中` : ""}
-        {failFrame ? ` · 有镜头生成失败，可重试` : ""}
-        {sbNotice ? ` · ${sbNotice}` : ""}
-      </small>
-      {failFrame?.error ? (
-        <small role="alert" style={{ color: "#ff9d8a", overflowWrap: "anywhere" }}>
-          {failFrame.error}
+          ▸
+        </span>
+        <span
+          style={{
+            fontSize: 15, fontWeight: 700, minWidth: 0, lineHeight: 1.35,
+            whiteSpace: "normal", overflowWrap: "anywhere",
+          }}
+        >
+          {sbTitle}
+        </span>
+        <span style={{ flex: 1 }} />
+        <small style={{ color: "#aaaab3", fontSize: 12.5, flex: "none" }}>
+          {sbOpen ? "收起" : "展开"}
         </small>
-      ) : null}
-      {shots.length ? (
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-          {shots.map((s, i) => (
-            <span
-              key={i}
-              style={{
-                display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12,
-                border: "1px solid #303037", borderRadius: 999, padding: "2px 4px 2px 9px",
-                color: shotState[i] === "失败" ? "#ff9d8a" : "#d8d8de",
-              }}
-            >
-              {String(i + 1).padStart(2, "0")} {s.title || "镜头"} · {shotState[i]}
-              <button
-                type="button"
-                className="btn ghost compact"
-                style={{ minHeight: 22, padding: "0 6px", fontSize: 12 }}
-                disabled={genStoryboard.isPending || shotState[i] === "生成中"}
-                onClick={() => genStoryboard.mutate([i])}
-                aria-label={`重新生成镜头 ${i + 1} 分镜图`}
-                title="重新生成这一镜"
-              >
-                重生成
-              </button>
-            </span>
-          ))}
+      </button>
+      {sbOpen ? (
+        <>
+          <small role="status" style={{ color: "#aaaab3", fontSize: 13 }}>
+            分镜图 {doneCount}/{shots.length}
+            {genCount ? ` · ${genCount} 个生成中` : ""}
+            {sbNotice ? ` · ${sbNotice}` : ""}
+          </small>
+      <button
+        type="button"
+        className="btn hot"
+        style={{ width: "100%", height: 48, fontSize: 15, fontWeight: 700 }}
+        disabled={!shots.length || genStoryboard.isPending || genCount > 0}
+        onClick={() => genStoryboard.mutate(missing.length ? missing : shots.map((_, i) => i))}
+      >
+        {genStoryboard.isPending
+          ? "正在提交…"
+          : genCount > 0
+            ? "分镜图生成中…"
+            : missing.length
+              ? `生成分镜图（${missing.length} 个镜头）`
+              : "重新生成分镜图"}
+      </button>
+      {genCount > 0 ? (
+        <div className="muse-progress" role="progressbar" aria-label="分镜图生成中">
+          <div />
         </div>
       ) : null}
+      <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.6, color: "#aaaab3" }}>
+        一般情况下不建议生成分镜图：文字分镜已经足够，生成视频只传文字即可；只有需要精确控制画面构图时再生成，自己生成的分镜图默认带入视频生成。Demo 里的分镜图默认不带入，需要时打开对应镜头的「带入视频」开关。
+      </p>
+      <small role="status" style={{ color: "#aaaab3", fontSize: 12.5 }}>
+        {refStatusText}
+      </small>
+      {shots.map((s, i) => {
+        const st = shotState[i] ?? "未生成";
+        const frame = frameByKey.get(shotKeys[i] ?? "");
+        return (
+          <div
+            key={i}
+            style={{
+              display: "flex", alignItems: "center", gap: 10, minWidth: 0,
+              borderTop: i ? "1px solid #26262c" : "none", paddingTop: i ? 10 : 0,
+            }}
+          >
+            {shotThumb[i] ? (
+              <img
+                src={shotThumb[i]}
+                alt={`镜头 ${i + 1} 分镜图`}
+                style={{
+                  width: 44, height: 58, objectFit: "cover", borderRadius: 8,
+                  border: "1px solid #303037", flex: "none", background: "#000",
+                }}
+              />
+            ) : (
+              <span
+                aria-hidden="true"
+                style={{
+                  width: 44, height: 58, borderRadius: 8, flex: "none",
+                  border: "1px dashed #3a3a42", display: "flex",
+                  alignItems: "center", justifyContent: "center",
+                  color: "#77777f", fontSize: 12,
+                }}
+              >
+                {String(i + 1).padStart(2, "0")}
+              </span>
+            )}
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontSize: 14, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {String(i + 1).padStart(2, "0")} {s.title || "镜头"}
+              </div>
+              <small style={{ color: statusColor(st), fontSize: 13 }}>{st}</small>
+              {st === "失败" && frame?.error ? (
+                <small role="alert" style={{ display: "block", color: "#ff9d8a", overflowWrap: "anywhere" }}>
+                  {frame.error}
+                </small>
+              ) : null}
+            </div>
+            {shotThumb[i] ? (
+              <button
+                type="button"
+                role="switch"
+                aria-checked={isRefOn(i)}
+                aria-label={`镜头 ${i + 1} 分镜图带入视频`}
+                onClick={() => toggleRef(i)}
+                style={{
+                  flex: "none", display: "flex", flexDirection: "column",
+                  alignItems: "center", gap: 3, minHeight: 42, padding: "2px 0",
+                  background: "none", border: "none", cursor: "pointer",
+                  color: isRefOn(i) ? "#ffb59d" : "#77777f", fontSize: 11,
+                }}
+              >
+                <span
+                  aria-hidden="true"
+                  style={{
+                    width: 38, height: 22, borderRadius: 11, position: "relative",
+                    background: isRefOn(i) ? "#ff7847" : "#2a2a2f",
+                    border: `1px solid ${isRefOn(i) ? "#ff7847" : "#3a3a42"}`,
+                    transition: "background .15s ease",
+                  }}
+                >
+                  <span
+                    style={{
+                      position: "absolute", top: 2, left: isRefOn(i) ? 18 : 2,
+                      width: 16, height: 16, borderRadius: "50%", background: "#fff",
+                      transition: "left .15s ease",
+                    }}
+                  />
+                </span>
+                带入视频
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="btn outline"
+              style={{ minHeight: 42, padding: "0 16px", fontSize: 14, flex: "none" }}
+              disabled={genStoryboard.isPending || st === "生成中"}
+              onClick={() => genStoryboard.mutate([i])}
+              aria-label={`${st === "未生成" ? "生成" : "重新生成"}镜头 ${i + 1} 分镜图`}
+            >
+              {st === "未生成" ? "生成" : "重生成"}
+            </button>
+          </div>
+        );
+      })}
+        </>
+      ) : null}
     </section>
-  );
+  ) : null;
 
   return (
     <>
@@ -404,7 +723,9 @@ function JobCard({
   retrying: boolean;
 }) {
   const [confirming, setConfirming] = useState(false);
-  const meta = `${job.ratio} · 约 ${Math.round(job.durationSecs)} 秒`;
+  const meta = `${job.ratio} · 约 ${Math.round(job.durationSecs)} 秒 · ${
+    job.storyboardRefCount > 0 ? `带分镜图 ×${job.storyboardRefCount}` : "纯文字"
+  }`;
   const label =
     job.status === "generating" ? "生成中" : job.status === "done" ? "已完成" : "生成失败";
   const dotStyle =
@@ -431,7 +752,7 @@ function JobCard({
           aria-hidden="true"
         />
         <strong style={{ fontSize: 14, whiteSpace: "nowrap" }}>{label}</strong>
-        <small style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+        <small style={{ minWidth: 0, overflowWrap: "anywhere" }}>
           {job.status === "generating"
             ? `${waitedText(job.created_at, now)} · ${meta}`
             : job.status === "done"

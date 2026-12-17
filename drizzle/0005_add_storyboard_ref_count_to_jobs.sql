@@ -1,0 +1,1 @@
+ALTER TABLE jobs ADD COLUMN storyboard_ref_count INTEGER NOT NULL DEFAULT 0;

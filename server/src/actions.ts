@@ -1,5 +1,6 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { desc, eq, inArray } from "drizzle-orm";
+import { privilegedContracts } from "@space/privileged";
 import * as schema from "./schema";
 
 const statusEnum = z.enum(["generating", "done", "failed"]);
@@ -13,6 +14,7 @@ const jobShape = z.object({
   resultUrl: z.string().nullable(),
   error: z.string().nullable(),
   isDemo: z.boolean(),
+  storyboardRefCount: z.number(),
   created_at: z.string(),
 });
 
@@ -36,6 +38,7 @@ async function jobToShape(ctx: Ctx, row: JobRow): Promise<z.infer<typeof jobShap
     resultUrl: row.resultBlobKey ? await safeBlobUrl(ctx, row.resultBlobKey) : null,
     error: row.error,
     isDemo: row.isDemo,
+    storyboardRefCount: row.storyboardRefCount,
     created_at: row.createdAt.toISOString(),
   };
 }
@@ -47,6 +50,8 @@ const frameShape = z.object({
   ratio: z.string(),
   status: statusEnum,
   imageUrl: z.string().nullable(),
+  // Demo 自带分镜图（带入视频默认关）；KK 自己生成的为 false（默认开）。
+  isDemo: z.boolean(),
   error: z.string().nullable(),
   updated_at: z.string(),
 });
@@ -60,6 +65,7 @@ async function frameToShape(ctx: Ctx, row: FrameRow): Promise<z.infer<typeof fra
     ratio: row.ratio,
     status: row.status,
     imageUrl: row.resultBlobKey ? await safeBlobUrl(ctx, row.resultBlobKey) : null,
+    isDemo: row.isDemo,
     error: row.error,
     updated_at: row.updatedAt.toISOString(),
   };
@@ -87,15 +93,32 @@ export const Actions = {
 
   generateVideo: defineAction({
     description:
-      "Creates a video generation job from the storyboard workspace's current prompt and spawns a background agent task that generates the video with Muse and calls back completeVideoJob.",
+      "Creates a video generation job from the storyboard workspace's current prompt, automatically attaching any existing storyboard frames as reference images, and spawns a background agent task that generates the video with Muse and calls back completeVideoJob.",
+    privileged: [privilegedContracts.writeReferenceFrames],
     request: z.object({
       prompt: z.string().trim().min(1).max(20000),
       ratio: z.string().trim().min(1).max(20).default("16:9"),
       durationSecs: z.number().min(1).max(120).default(10),
+      // 自动规则（无开关）：已有分镜图时客户端把当前分镜图一并提交，
+      // 服务端落盘后随后台任务交给视频工具当参考；没有分镜图时为空数组，只传文字。
+      storyboardRefs: z
+        .array(
+          z.object({
+            shotIndex: z.number().int().min(0).max(63),
+            title: z.string().max(200).default(""),
+            mimeType: z.enum(["image/webp", "image/png", "image/jpeg", "image/gif"]),
+            dataBase64: z.string().min(1).max(6_000_000),
+          }),
+        )
+        .max(12)
+        .default([]),
     }),
     response: z.object({ job: jobShape }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      const refs = [...args.storyboardRefs]
+        .sort((a, b) => a.shotIndex - b.shotIndex)
+        .filter((r, i, all) => all.findIndex((x) => x.shotIndex === r.shotIndex) === i);
       const inserted = await db
         .insert(schema.jobs)
         .values({
@@ -103,17 +126,60 @@ export const Actions = {
           ratio: args.ratio,
           durationSecs: args.durationSecs,
           status: "generating",
+          storyboardRefCount: refs.length,
         })
         .returning();
       const job = inserted[0];
       if (!job) throw new Error("创建生成任务失败，请重试");
 
+      // 有分镜图就先落盘成后台任务能读的本地文件；落盘失败如实标失败，
+      // 绝不退回纯文字生成假装带了图。
+      let refPaths: { shotIndex: number; path: string }[] = [];
+      if (refs.length) {
+        try {
+          const written = await ctx.executePrivileged(privilegedContracts.writeReferenceFrames, {
+            spaceDir: ctx.spaceDir,
+            jobId: job.id,
+            frames: refs.map((r) => ({
+              shotIndex: r.shotIndex,
+              mimeType: r.mimeType,
+              dataBase64: r.dataBase64,
+            })),
+          });
+          refPaths = written.paths;
+          if (refPaths.length !== refs.length) throw new Error("分镜图落盘张数不对");
+        } catch (e) {
+          await db
+            .update(schema.jobs)
+            .set({
+              status: "failed",
+              error: `分镜图参考没能准备好，本次没有生成：${e instanceof Error ? e.message : "未知错误"}`,
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.jobs.id, job.id));
+          const fresh = await db.select().from(schema.jobs).where(eq(schema.jobs.id, job.id));
+          ctx.invalidateQueries();
+          return { job: await jobToShape(ctx, fresh[0] ?? job) };
+        }
+      }
+
       const secs = Math.round(args.durationSecs);
+      const refLines = refPaths.map((p) => {
+        const ref = refs.find((r) => r.shotIndex === p.shotIndex);
+        return `- 镜头 ${String(p.shotIndex + 1).padStart(2, "0")}${ref?.title ? `「${ref.title}」` : ""}：${p.path}`;
+      });
       const message = [
         `请生成一条视频，并把结果回存到「Muse视频生成」空间（slug: museshi-pin-sheng-cheng）的第 ${job.id} 号生成任务。`,
         `用 media.generate_video 生成，提示词原样使用下面这段工作台提示词，不要改写、不要删减分镜：`,
         `---提示词开始---\n${args.prompt}\n---提示词结束---`,
         `画幅比例：${args.ratio}，务必按这个比例生成。时长约 ${secs} 秒；若生成工具单条上限低于 ${secs} 秒，就按上限生成并把分镜节奏等比压缩，不要丢镜头。`,
+        ...(refPaths.length
+          ? [
+              `本次带了 ${refPaths.length} 张分镜图参考（已有分镜图自动带入）。调用 media.generate_video 时，把下面这些文件按所列顺序放进 files 参数，它们依次对应各镜头，用作对应镜头的参考图/首帧参考：每个镜头的构图、主体位置和色调尽量贴合对应分镜图，镜头之间按文字分镜的时间段过渡：`,
+              ...refLines,
+              `如果 media.generate_video 不接受参考图文件、或张数超出它的上限，不要退回纯文字生成假装带了图：直接调用 failVideoJob 如实说明原因。`,
+            ]
+          : [`本次没有分镜图，只按上面的文字提示词生成，不要自己另找参考图。`]),
         `你最多可以生成 1 条视频，不要多生成。`,
         `生成成功后，调用该空间的 completeVideoJob 动作回存：参数 jobId = ${job.id}，mimeType = "video/mp4"，dataBase64 字段传 {"$file": "<生成的视频文件本地路径>"}。`,
         `如果生成失败（包括视频额度耗尽、被限流），调用 failVideoJob 动作：参数 jobId = ${job.id}，error 用中文写清真实失败原因；额度类错误把重置时间也写上。不要假装成功，不要拿本地预演或旧视频充数。`,
@@ -211,6 +277,7 @@ export const Actions = {
 
   deleteJob: defineAction({
     description: "Deletes one generation job record and its stored video file.",
+    privileged: [privilegedContracts.removeReferenceFrames],
     request: z.object({ id: z.number().int().positive() }),
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
@@ -220,6 +287,14 @@ export const Actions = {
       if (row?.isDemo) throw new Error("这条成片是 Demo 展示，不能删除");
       if (row?.resultBlobKey) {
         await ctx.blobs.delete(row.resultBlobKey).catch(() => undefined);
+      }
+      if (row && row.storyboardRefCount > 0) {
+        await ctx
+          .executePrivileged(privilegedContracts.removeReferenceFrames, {
+            spaceDir: ctx.spaceDir,
+            jobId: args.id,
+          })
+          .catch(() => undefined);
       }
       await db.delete(schema.jobs).where(eq(schema.jobs.id, args.id));
       ctx.invalidateQueries();
@@ -281,6 +356,8 @@ export const Actions = {
               ratio: f.ratio,
               status: "generating",
               resultBlobKey: null,
+              // KK 自己重新生成的不再是 Demo 图，带入视频按自生成图默认开。
+              isDemo: false,
               error: null,
               updatedAt: new Date(),
             })

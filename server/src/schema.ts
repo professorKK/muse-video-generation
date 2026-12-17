@@ -12,6 +12,8 @@ export const jobs = sqliteTable("jobs", {
   resultBlobKey: text("result_blob_key"),
   // 被选作 Demo 展示的那条成片（同时只一条）；Demo 记录受保护，不可删除。
   isDemo: integer("is_demo", { mode: "boolean" }).notNull().default(false),
+  // 本次生成自动带入的分镜图参考张数（0 = 没有分镜图，只传了文字）。
+  storyboardRefCount: integer("storyboard_ref_count").notNull().default(0),
   error: text("error"),
   taskId: text("task_id"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
@@ -33,6 +35,9 @@ export const storyboardFrames = sqliteTable("storyboard_frames", {
     .notNull()
     .default("generating"),
   resultBlobKey: text("result_blob_key"),
+  // Demo 自带的分镜图（v1.7.1）：「带入视频」开关默认关；KK 自己重新生成
+  // 后清掉标记，按自生成图默认开。迁移把已有的火车 Demo 图标上。
+  isDemo: integer("is_demo", { mode: "boolean" }).notNull().default(false),
   error: text("error"),
   taskId: text("task_id"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
