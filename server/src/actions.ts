@@ -1,5 +1,6 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { asc, count, desc, eq, inArray, lt, max } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, lt, max, ne } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
 import { privilegedContracts } from "@space/privileged";
 import * as schema from "./schema";
 
@@ -89,8 +90,23 @@ const frameShape = z.object({
 });
 
 type FrameRow = typeof schema.storyboardFrames.$inferSelect;
+// 列表只查展示需要的列，不把 prompt 正文读进内存（v1.11.0）。
+type FrameSummaryRow = Pick<
+  FrameRow,
+  "id" | "shotKey" | "ratio" | "status" | "resultBlobKey" | "isDemo" | "error" | "updatedAt"
+>;
+const frameSummaryCols = {
+  id: schema.storyboardFrames.id,
+  shotKey: schema.storyboardFrames.shotKey,
+  ratio: schema.storyboardFrames.ratio,
+  status: schema.storyboardFrames.status,
+  resultBlobKey: schema.storyboardFrames.resultBlobKey,
+  isDemo: schema.storyboardFrames.isDemo,
+  error: schema.storyboardFrames.error,
+  updatedAt: schema.storyboardFrames.updatedAt,
+};
 
-async function frameToShape(ctx: Ctx, row: FrameRow): Promise<z.infer<typeof frameShape>> {
+async function frameToShape(ctx: Ctx, row: FrameSummaryRow): Promise<z.infer<typeof frameShape>> {
   return {
     id: row.id,
     shotKey: row.shotKey,
@@ -105,6 +121,17 @@ async function frameToShape(ctx: Ctx, row: FrameRow): Promise<z.infer<typeof fra
 
 const okResponse = z.object({ ok: z.literal(true) });
 
+// 参考图副本回收（v1.11.0）：生成完成/失败后 refs/job-<id> 就没用了，
+// 立刻删，不等删成片；删失败不影响成片本身。
+async function cleanupRefFrames(ctx: Ctx, jobId: number): Promise<void> {
+  await ctx
+    .executePrivileged(privilegedContracts.removeReferenceFrames, {
+      spaceDir: ctx.spaceDir,
+      jobId,
+    })
+    .catch(() => undefined);
+}
+
 // 多项目库（v1.9.0）：data 是八步草稿 deck JSON（{d, si, pi, step}），
 // 与本机缓存、JSON 打开/保存同一格式。服务端只做结构校验后原样存，
 // 不改写用户草稿；校验不过如实报错，绝不存半成品。
@@ -118,7 +145,22 @@ const projectSummaryShape = z.object({
   updated_at: z.string(),
 });
 type ProjectRow = typeof schema.projects.$inferSelect;
-function projectSummary(row: ProjectRow): z.infer<typeof projectSummaryShape> {
+// 摘要列（不含 data 草稿正文）：列表/排序/重命名等只查这些（v1.11.0，
+// 原先 listProjects 把全部草稿正文查出来再丢弃）。
+type ProjectSummaryRow = Pick<
+  ProjectRow,
+  "id" | "title" | "titleAuto" | "theme" | "sortOrder" | "createdAt" | "updatedAt"
+>;
+const projectSummaryCols = {
+  id: schema.projects.id,
+  title: schema.projects.title,
+  titleAuto: schema.projects.titleAuto,
+  theme: schema.projects.theme,
+  sortOrder: schema.projects.sortOrder,
+  createdAt: schema.projects.createdAt,
+  updatedAt: schema.projects.updatedAt,
+};
+function projectSummary(row: ProjectSummaryRow): z.infer<typeof projectSummaryShape> {
   return {
     id: row.id,
     title: row.title,
@@ -358,7 +400,10 @@ export const Actions = {
   generateVideo: defineAction({
     description:
       "Creates a video generation job from the storyboard workspace's current prompt, automatically attaching any existing storyboard frames as reference images, and spawns a background agent task that generates the video with Muse and calls back completeVideoJob.",
-    privileged: [privilegedContracts.writeReferenceFrames],
+    privileged: [
+      privilegedContracts.writeReferenceFrames,
+      privilegedContracts.removeReferenceFrames,
+    ],
     request: z.object({
       prompt: z.string().trim().min(1).max(20000),
       // 所属项目（v1.9.0）：当前项目 id + 名字快照（重试旧成片时传原归属）。
@@ -436,6 +481,7 @@ export const Actions = {
               updatedAt: new Date(),
             })
             .where(eq(schema.jobs.id, job.id));
+          await cleanupRefFrames(ctx, job.id);
           const fresh = await db.select().from(schema.jobs).where(eq(schema.jobs.id, job.id));
           ctx.invalidateQueries();
           return { job: await jobToShape(ctx, fresh[0] ?? job, projectTitleSnapshot) };
@@ -481,6 +527,7 @@ export const Actions = {
             updatedAt: new Date(),
           })
           .where(eq(schema.jobs.id, job.id));
+        if (refPaths.length) await cleanupRefFrames(ctx, job.id);
       }
 
       const fresh = await db.select().from(schema.jobs).where(eq(schema.jobs.id, job.id));
@@ -492,15 +539,18 @@ export const Actions = {
   completeVideoJob: defineAction({
     description:
       "Callback for the background video-generation task: stores the finished video file on its job and marks it done.",
+    privileged: [privilegedContracts.removeReferenceFrames],
     request: z.object({
       jobId: z.number().int().positive(),
-      dataBase64: z.string().min(1),
+      // 上限约 105MB 文件（v1.11.0）：防异常大文件整份进内存。
+      dataBase64: z.string().min(1).max(140_000_000),
       mimeType: z.string().min(1).max(100).default("video/mp4"),
     }),
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
       const bytes = Buffer.from(args.dataBase64, "base64");
       if (bytes.length === 0) throw new Error("视频文件是空的");
+      if (bytes.length > 110_000_000) throw new Error("视频文件太大了，没有回存");
       const key = `results/${args.jobId}-${crypto.randomUUID()}`;
       await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
       const db = ctx.db<typeof schema>();
@@ -508,6 +558,7 @@ export const Actions = {
         .update(schema.jobs)
         .set({ status: "done", resultBlobKey: key, error: null, updatedAt: new Date() })
         .where(eq(schema.jobs.id, args.jobId));
+      await cleanupRefFrames(ctx, args.jobId);
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -516,6 +567,7 @@ export const Actions = {
   failVideoJob: defineAction({
     description:
       "Callback for the background video-generation task: marks its job failed with the given reason.",
+    privileged: [privilegedContracts.removeReferenceFrames],
     request: z.object({
       jobId: z.number().int().positive(),
       error: z.string().min(1).max(1000),
@@ -527,6 +579,7 @@ export const Actions = {
         .update(schema.jobs)
         .set({ status: "failed", error: args.error, updatedAt: new Date() })
         .where(eq(schema.jobs.id, args.jobId));
+      await cleanupRefFrames(ctx, args.jobId);
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -591,7 +644,7 @@ export const Actions = {
       if (!args.shotKeys.length) return { frames: [] };
       const db = ctx.db<typeof schema>();
       const rows = await db
-        .select()
+        .select(frameSummaryCols)
         .from(schema.storyboardFrames)
         .where(inArray(schema.storyboardFrames.shotKey, args.shotKeys));
       return { frames: await Promise.all(rows.map((row) => frameToShape(ctx, row))) };
@@ -617,10 +670,13 @@ export const Actions = {
     response: z.object({ frames: z.array(frameShape) }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const rows: FrameRow[] = [];
+      const rows: FrameSummaryRow[] = [];
       for (const f of args.frames) {
         const existing = await db
-          .select()
+          .select({
+            id: schema.storyboardFrames.id,
+            resultBlobKey: schema.storyboardFrames.resultBlobKey,
+          })
           .from(schema.storyboardFrames)
           .where(eq(schema.storyboardFrames.shotKey, f.shotKey));
         const old = existing[0];
@@ -641,17 +697,49 @@ export const Actions = {
               updatedAt: new Date(),
             })
             .where(eq(schema.storyboardFrames.id, old.id))
-            .returning();
+            .returning(frameSummaryCols);
           if (updated[0]) rows.push(updated[0]);
         } else {
           const inserted = await db
             .insert(schema.storyboardFrames)
             .values({ shotKey: f.shotKey, prompt: f.prompt, ratio: f.ratio, status: "generating" })
-            .returning();
+            .returning(frameSummaryCols);
           if (inserted[0]) rows.push(inserted[0]);
         }
       }
       if (!rows.length) throw new Error("创建分镜图任务失败，请重试");
+
+      // 孤儿分镜图回收（v1.11.0）：改镜头内容会产生新 shot_key，旧帧变孤儿
+      // 无人清理。非 Demo、非生成中的帧只保留最近 200 张，更旧的连图一起删；
+      // Demo 图和正在生成的永不动，当前项目刚生成的也在保留内。
+      try {
+        const keep = await db
+          .select({
+            id: schema.storyboardFrames.id,
+            resultBlobKey: schema.storyboardFrames.resultBlobKey,
+          })
+          .from(schema.storyboardFrames)
+          .where(
+            and(
+              eq(schema.storyboardFrames.isDemo, false),
+              ne(schema.storyboardFrames.status, "generating"),
+            ),
+          )
+          .orderBy(desc(schema.storyboardFrames.updatedAt), desc(schema.storyboardFrames.id));
+        const excess = keep.slice(200);
+        if (excess.length) {
+          for (const old of excess) {
+            if (old.resultBlobKey) {
+              await ctx.blobs.delete(old.resultBlobKey).catch(() => undefined);
+            }
+          }
+          await db
+            .delete(schema.storyboardFrames)
+            .where(inArray(schema.storyboardFrames.id, excess.map((r) => r.id)));
+        }
+      } catch {
+        // 回收失败不影响本次生成，下次再清。
+      }
 
       const list = rows
         .map((row, i) => {
@@ -659,7 +747,7 @@ export const Actions = {
           return [
             `【分镜图 ${i + 1}/${rows.length}】frameId = ${row.id}，画幅比例 ${row.ratio}${f?.title ? `，镜头名「${f.title}」` : ""}`,
             `提示词原样使用，不要改写：`,
-            row.prompt,
+            f?.prompt ?? "",
           ].join("\n");
         })
         .join("\n\n");
@@ -696,7 +784,7 @@ export const Actions = {
         }
       }
       const fresh = await db
-        .select()
+        .select(frameSummaryCols)
         .from(schema.storyboardFrames)
         .where(inArray(schema.storyboardFrames.id, rows.map((r) => r.id)));
       ctx.invalidateQueries();
@@ -709,13 +797,15 @@ export const Actions = {
       "Callback for the background storyboard task: stores the finished storyboard image on its frame and marks it done.",
     request: z.object({
       frameId: z.number().int().positive(),
-      dataBase64: z.string().min(1),
+      // 上限约 15MB 文件（v1.11.0）。
+      dataBase64: z.string().min(1).max(20_000_000),
       mimeType: z.string().min(1).max(100).default("image/webp"),
     }),
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
       const bytes = Buffer.from(args.dataBase64, "base64");
       if (bytes.length === 0) throw new Error("分镜图文件是空的");
+      if (bytes.length > 16_000_000) throw new Error("分镜图文件太大了，没有回存");
       const key = `storyboard/${args.frameId}-${crypto.randomUUID()}`;
       await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
       const db = ctx.db<typeof schema>();
@@ -756,7 +846,7 @@ export const Actions = {
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
       const rows = await db
-        .select()
+        .select(projectSummaryCols)
         .from(schema.projects)
         .orderBy(asc(schema.projects.sortOrder), desc(schema.projects.updatedAt), asc(schema.projects.id));
       return { projects: rows.map(projectSummary) };
@@ -795,9 +885,13 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       if (args.onlyIfEmpty) {
-        const existing = await db.select().from(schema.projects);
-        const same = existing.find((row) => row.data === args.data);
-        if (same) return { project: projectSummary(same) };
+        // 数据库内比对草稿是否相同，只回摘要列，不把全部正文读进内存。
+        const same = await db
+          .select(projectSummaryCols)
+          .from(schema.projects)
+          .where(eq(schema.projects.data, args.data))
+          .limit(1);
+        if (same[0]) return { project: projectSummary(same[0]) };
       }
       // 新项目卡片排到最后（像浏览器新标签）；当前项目始终在顶栏露出。
       const top = await db
@@ -812,7 +906,7 @@ export const Actions = {
           sortOrder: (top[0]?.m ?? -1) + 1,
           data: args.data,
         })
-        .returning();
+        .returning(projectSummaryCols);
       const row = inserted[0];
       if (!row) throw new Error("创建项目失败，请重试");
       ctx.invalidateQueries();
@@ -832,7 +926,7 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const rows = await db
-        .select()
+        .select({ id: schema.projects.id, titleAuto: schema.projects.titleAuto })
         .from(schema.projects)
         .where(eq(schema.projects.id, args.id));
       const row = rows[0];
@@ -847,8 +941,9 @@ export const Actions = {
           updatedAt: new Date(),
         })
         .where(eq(schema.projects.id, args.id))
-        .returning();
-      const fresh = updated[0] ?? row;
+        .returning(projectSummaryCols);
+      const fresh = updated[0];
+      if (!fresh) throw new Error("这个项目已经不在项目库里了，草稿还保存在本机");
       ctx.invalidateQueries();
       return { project: projectSummary(fresh) };
     },
@@ -867,7 +962,7 @@ export const Actions = {
         .update(schema.projects)
         .set({ title: args.title, titleAuto: false, updatedAt: new Date() })
         .where(eq(schema.projects.id, args.id))
-        .returning();
+        .returning(projectSummaryCols);
       const row = updated[0];
       if (!row) throw new Error("这个项目已经不在项目库里了");
       ctx.invalidateQueries();
@@ -909,14 +1004,17 @@ export const Actions = {
       ) {
         throw new Error("项目列表已变化，刷新后再拖动排序");
       }
-      for (let i = 0; i < args.ids.length; i++) {
-        await db
+      // 一批原子写入（v1.11.0）：不再逐行顺序 update，中途失败不会留半套顺序。
+      const statements: BatchItem<"sqlite">[] = args.ids.map((id, i) =>
+        db
           .update(schema.projects)
           .set({ sortOrder: i })
-          .where(eq(schema.projects.id, args.ids[i] as number));
-      }
+          .where(eq(schema.projects.id, id)),
+      );
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
       const rows = await db
-        .select()
+        .select(projectSummaryCols)
         .from(schema.projects)
         .orderBy(asc(schema.projects.sortOrder), asc(schema.projects.id));
       ctx.invalidateQueries();

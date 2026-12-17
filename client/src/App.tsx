@@ -9,6 +9,13 @@ import jollyLogo from "./assets/jolly-logo.webp";
 import storyboardTrain1 from "./assets/storyboard-train-1.webp";
 import storyboardTrain2 from "./assets/storyboard-train-2.webp";
 import storyboardTrain3 from "./assets/storyboard-train-3.webp";
+// v1.11.0 性能优化：44×58 分镜缩略图用小图（每张几 KB），全图只供预演/带入；
+// 日落示例图抽成独立资源懒加载，不再 617KB 内嵌进 JS 包。
+import storyboardTrainThumb1 from "./assets/storyboard-train-1-thumb.webp";
+import storyboardTrainThumb2 from "./assets/storyboard-train-2-thumb.webp";
+import storyboardTrainThumb3 from "./assets/storyboard-train-3-thumb.webp";
+import sunsetArt from "./assets/sunset-art.webp";
+import sunsetArtThumb from "./assets/sunset-art-thumb.webp";
 
 type ProjectShot = {
   title: string; len: number; size: string; angle: string; move: string; action: string;
@@ -105,6 +112,12 @@ declare global {
     // 补全中状态同步回按钮，补全结果经 __museApplyProject 填入（可撤销）。
     // 多项目库（v1.9.0）：整份草稿读写、空白草稿、保存状态、顶栏新建。
     __museGetDeck?: () => Deck;
+    // v1.11.0 事件桥：工作台编辑时通知版本号，React 按需读引用（不深拷贝），
+    // 替代原先每秒整份草稿深拷贝+全量 JSON 比对的轮询。
+    __musePeekDeck?: () => Deck & { version: number };
+    __museDeckChanged?: (version: number) => void;
+    __museArtUrl?: string;
+    __museArtThumbUrl?: string;
     __museBlankDeck?: () => Deck;
     __museLoadDeck?: (deck: Deck) => boolean;
     __museSetSaveStatus?: (text: string, err?: boolean) => void;
@@ -354,6 +367,12 @@ export function App() {
     requestEnlarged(video, () => setEnlarged({ src, title, inline: video }));
   const startedRef = useRef(false);
   const hostRef = useRef<HTMLDivElement | null>(null);
+  // 工作台当前草稿的引用镜像（事件桥同步时更新），生成/补全等动作读它，
+  // 不等 React 状态刷新也不会拿到旧草稿。
+  const projectRef = useRef<Project | null>(null);
+  const shotKeysRef = useRef<string[]>([]);
+  const syncDeckRef = useRef<() => void>(() => {});
+  const scheduleSyncRef = useRef<() => void>(() => {});
 
   // AI 成片分页（v1.9.0）：游标分页 +「加载更多」，不再只取最新 30 条；
   // Demo 单独查询置顶，成片再多也不会被挤掉。
@@ -428,7 +447,7 @@ export function App() {
   const syncDoneRef = useRef(false);
   const initStartedRef = useRef(false);
   const lastSavedJsonRef = useRef<string | null>(null);
-  const pendingSaveRef = useRef<{ id: number; json: string; deck: Deck } | null>(null);
+  const pendingSaveRef = useRef<{ id: number; json: string; theme: string } | null>(null);
   const saveTimerRef = useRef<number | undefined>(undefined);
   const flushingRef = useRef<Promise<boolean> | null>(null);
   const projBusyRef = useRef(false);
@@ -544,18 +563,30 @@ export function App() {
     }
   };
 
+  // 当前草稿序列化（只在真正保存/比对时做一次，不再每秒深拷贝比对）。
+  const currentDeckJson = (): string | null => {
+    const peek = window.__musePeekDeck?.();
+    if (!peek) return null;
+    return JSON.stringify({ d: peek.d, si: peek.si, pi: peek.pi, step: peek.step });
+  };
+
   // 把当前工作台草稿抓进待保存队列（切换/新建前调用，保证最后一秒的
-  // 编辑也先保存，不等 1 秒轮询）。
+  // 编辑也先保存）。
   const capturePending = () => {
     if (!syncDoneRef.current || !currentIdRef.current) return;
-    const deck = window.__museGetDeck?.();
-    if (!deck) return;
-    const json = JSON.stringify(deck);
+    const peek = window.__musePeekDeck?.();
+    const json = currentDeckJson();
+    if (!peek || json == null) return;
     if (json === lastSavedJsonRef.current) {
       pendingSaveRef.current = null;
+      setSaveState((prev) => (prev === "dirty" ? "saved" : prev));
       return;
     }
-    pendingSaveRef.current = { id: currentIdRef.current, json, deck };
+    pendingSaveRef.current = {
+      id: currentIdRef.current,
+      json,
+      theme: peek.d.theme ?? "",
+    };
   };
 
   const flushSave = async (): Promise<boolean> => {
@@ -578,8 +609,8 @@ export function App() {
           const summary = projectsRef.current.find((p) => p.id === pending.id);
           const res = await api.saveProject({
             id: pending.id,
-            title: summary?.titleAuto ? deriveTitle(pending.deck.d.theme ?? "") : undefined,
-            theme: (pending.deck.d.theme ?? "").slice(0, 500),
+            title: summary?.titleAuto ? deriveTitle(pending.theme) : undefined,
+            theme: pending.theme.slice(0, 500),
             data: pending.json,
           });
           lastSavedJsonRef.current = pending.json;
@@ -616,19 +647,11 @@ export function App() {
   const flushSaveRef = useRef(flushSave);
   flushSaveRef.current = flushSave;
 
-  // 编辑自动保存（防抖）：轮询发现草稿变了就排队，900ms 无新编辑后保存。
-  const scheduleAutosave = (deck: Deck) => {
+  // 编辑自动保存（防抖，v1.11.0 事件桥）：工作台每次编辑只发版本号通知，
+  // 这里只标脏并重置 900ms 计时；到点 flush 时才序列化一次并与已保存比对，
+  // 内容没变（比如撤销回原样）就不发请求。带参考图的大草稿不再每秒克隆。
+  const scheduleAutosave = () => {
     if (!syncDoneRef.current || !currentIdRef.current || projBusyRef.current) return;
-    const json = JSON.stringify(deck);
-    if (json === lastSavedJsonRef.current) {
-      if (pendingSaveRef.current) {
-        pendingSaveRef.current = null;
-        setSaveState("saved");
-      }
-      return;
-    }
-    if (pendingSaveRef.current?.json === json) return; // 已排队，别重置防抖
-    pendingSaveRef.current = { id: currentIdRef.current, json, deck };
     setSaveState((prev) => (prev === "saving" ? prev : "dirty"));
     window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => void flushSaveRef.current(), 900);
@@ -649,7 +672,7 @@ export function App() {
     if (!window.__museLoadDeck?.(deck)) throw new Error("这个项目的草稿格式不对，没有切换");
     setCurrentProject(id);
     pendingSaveRef.current = null;
-    lastSavedJsonRef.current = JSON.stringify(window.__museGetDeck?.() ?? deck);
+    lastSavedJsonRef.current = currentDeckJson() ?? JSON.stringify(deck);
     setSavedAt(new Date(res.project.updated_at));
     setSaveState("saved");
     return res.project;
@@ -711,7 +734,7 @@ export function App() {
       if (!window.__museLoadDeck?.(blank)) throw new Error("新项目没能打开");
       setCurrentProject(created.project.id);
       pendingSaveRef.current = null;
-      lastSavedJsonRef.current = JSON.stringify(window.__museGetDeck?.() ?? blank);
+      lastSavedJsonRef.current = currentDeckJson() ?? JSON.stringify(blank);
       setSavedAt(new Date());
       setSaveState("saved");
       setProjOpen(false);
@@ -797,7 +820,7 @@ export function App() {
           });
           if (!window.__museLoadDeck?.(blank)) throw new Error("新项目没能打开");
           setCurrentProject(created.project.id);
-          lastSavedJsonRef.current = JSON.stringify(window.__museGetDeck?.() ?? blank);
+          lastSavedJsonRef.current = currentDeckJson() ?? JSON.stringify(blank);
           setSavedAt(new Date());
           setSaveState("saved");
           await queryClient.invalidateQueries({ queryKey: ["projects"] });
@@ -831,11 +854,14 @@ export function App() {
     const list = projectsQuery.data.projects;
     void (async () => {
       try {
-        let deck = window.__museGetDeck?.();
-        for (let i = 0; !deck && i < 50; i++) {
+        let peek = window.__musePeekDeck?.();
+        for (let i = 0; !peek && i < 50; i++) {
           await new Promise((r) => setTimeout(r, 100));
-          deck = window.__museGetDeck?.();
+          peek = window.__musePeekDeck?.();
         }
+        const deck: Deck | undefined = peek
+          ? { d: peek.d, si: peek.si, pi: peek.pi, step: peek.step }
+          : undefined;
         if (!deck) throw new Error("工作台还没准备好");
         if (!list.length) {
           const created = await api.createProject({
@@ -869,7 +895,11 @@ export function App() {
           const localJson = JSON.stringify(deck);
           const server = await api.getProject({ id: chosen.id });
           if (server.project && server.project.data !== localJson) {
-            pendingSaveRef.current = { id: chosen.id, json: localJson, deck };
+            pendingSaveRef.current = {
+              id: chosen.id,
+              json: localJson,
+              theme: deck.d.theme ?? "",
+            };
             setSaveState("dirty");
             await flushSaveRef.current();
           } else {
@@ -916,28 +946,29 @@ export function App() {
     };
   }, [projOpen, cardDeletingId]);
 
-  // 分镜图：轮询工作台当前项目（镜头内容变了 shot_key 就变），按 key 查已生成的分镜图。
+  // 分镜图：事件桥同步工作台当前项目（v1.11.0，替代 1 秒轮询深拷贝）。
+  // 工作台编辑时发版本号通知，150ms 合并后读引用同步：浅拷贝触发渲染，
+  // 镜头/人物等嵌套对象共享引用不克隆（图片字符串更不会复制）。
   const [project, setProject] = useState<Project | null>(null);
   const [shotKeys, setShotKeys] = useState<string[]>([]);
   // 分镜图区挂在第 05 步「分镜脚本」下方（#form 之后），只在该步显示。
   const [onStoryboardStep, setOnStoryboardStep] = useState(false);
-  useEffect(() => {
-    const tick = () => {
-      const stepNum = document.querySelector(".stepNum")?.textContent?.trim();
-      setOnStoryboardStep((prev) => (prev === (stepNum === "05") ? prev : stepNum === "05"));
-      const keys = window.__museShotKeys?.() ?? [];
-      setShotKeys((prev) => (prev.join("|") === keys.join("|") ? prev : keys));
-      const deck = window.__museGetDeck?.() ?? null;
-      const proj = deck?.d ?? window.__museGetProject?.() ?? null;
-      setProject((prev) =>
-        JSON.stringify(prev) === JSON.stringify(proj) ? prev : proj,
-      );
-      if (deck) scheduleAutosaveRef.current(deck);
-    };
-    tick();
-    const t = setInterval(tick, 1000);
-    return () => clearInterval(t);
-  }, []);
+  const syncTimerRef = useRef<number | undefined>(undefined);
+  const syncDeckNow = () => {
+    const peek = window.__musePeekDeck?.();
+    if (!peek) return;
+    projectRef.current = peek.d;
+    setProject({ ...peek.d });
+    const keys = window.__museShotKeys?.() ?? [];
+    shotKeysRef.current = keys;
+    setShotKeys((prev) => (prev.join("|") === keys.join("|") ? prev : keys));
+    setOnStoryboardStep(peek.step === 4);
+  };
+  syncDeckRef.current = syncDeckNow;
+  scheduleSyncRef.current = () => {
+    window.clearTimeout(syncTimerRef.current);
+    syncTimerRef.current = window.setTimeout(() => syncDeckRef.current(), 150);
+  };
 
   const storyboard = useQuery({
     queryKey: ["storyboard", shotKeys.join("|")],
@@ -989,24 +1020,26 @@ export function App() {
   // 内置图。KK 自己重新生成后标记清掉、换手动参考图也不算 Demo 图，
   // 都按自生成图默认开；只有 Demo 自带图默认关。
   const isDemoFrame = (i: number) => {
-    const s = project?.shots[i];
+    const proj = projectRef.current ?? project;
+    const keys = shotKeysRef.current.length ? shotKeysRef.current : shotKeys;
+    const s = proj?.shots[i];
     if (!s || s.image) return false;
-    const f = frameByKey.get(shotKeys[i] ?? "");
+    const f = frameByKey.get(keys[i] ?? "");
     if (f?.status === "done" && f.imageUrl) return f.isDemo;
     if (f?.status === "generating" && !f.isDemo) return false;
-    return /^火车窗外/.test(project?.theme ?? "") && i < 3;
+    return /^火车窗外/.test(proj?.theme ?? "") && i < 3;
   };
   const refChoiceKey = (i: number) =>
-    `${shotKeys[i] ?? ""}:${isDemoFrame(i) ? "demo" : "user"}`;
+    `${(shotKeysRef.current.length ? shotKeysRef.current : shotKeys)[i] ?? ""}:${isDemoFrame(i) ? "demo" : "user"}`;
   const isRefOn = (i: number) => {
-    const key = shotKeys[i] ?? "";
+    const key = (shotKeysRef.current.length ? shotKeysRef.current : shotKeys)[i] ?? "";
     if (!key) return true;
     const choice = refChoice[refChoiceKey(i)];
     if (typeof choice === "boolean") return choice;
     return !isDemoFrame(i);
   };
   const toggleRef = (i: number) => {
-    const key = shotKeys[i] ?? "";
+    const key = (shotKeysRef.current.length ? shotKeysRef.current : shotKeys)[i] ?? "";
     if (!key) return;
     const choiceKey = refChoiceKey(i);
     const nextValue = !isRefOn(i);
@@ -1025,22 +1058,28 @@ export function App() {
   // Demo 内置图默认关，见上），一张都不带时只传文字。
   // 每镜头取图优先级与本地预演一致：手动参考图 > 已生成分镜图 > 火车示例内置图。
   const collectStoryboardRefs = async (): Promise<StoryboardRef[]> => {
-    const shots = project?.shots ?? [];
-    const isTrain = /^火车窗外/.test(project?.theme ?? "");
+    syncDeckRef.current();
+    const proj = projectRef.current ?? project;
+    const keys = shotKeysRef.current.length ? shotKeysRef.current : shotKeys;
+    const shots = proj?.shots ?? [];
+    const isTrain = /^火车窗外/.test(proj?.theme ?? "");
     const builtin = [storyboardTrain1, storyboardTrain2, storyboardTrain3];
     const sources: { shotIndex: number; title: string; url: string }[] = [];
     shots.forEach((s, i) => {
       if (!isRefOn(i)) return; // 这张图被 KK 关掉了带入，不上传
-      const f = frameByKey.get(shotKeys[i] ?? "");
+      const f = frameByKey.get(keys[i] ?? "");
       const url =
         s.image ||
         (f?.status === "done" && f.imageUrl ? f.imageUrl : "") ||
         (isTrain && i < 3 ? (builtin[i] ?? "") : "");
       if (url) sources.push({ shotIndex: i, title: s.title ?? "", url });
     });
-    return Promise.all(
-      sources.slice(0, MAX_REFS).map((s) => fetchAsRef(s.shotIndex, s.title, s.url)),
-    );
+    // 逐张读取转 base64，避免 12 张图同时驻留 blob+字节+base64 三份。
+    const refs: StoryboardRef[] = [];
+    for (const src of sources.slice(0, MAX_REFS)) {
+      refs.push(await fetchAsRef(src.shotIndex, src.title, src.url));
+    }
+    return refs;
   };
   const collectRef = useRef(collectStoryboardRefs);
   collectRef.current = collectStoryboardRefs;
@@ -1059,13 +1098,16 @@ export function App() {
   const [sbOpen, setSbOpen] = useState(false);
   const genStoryboard = useMutation({
     mutationFn: (indices: number[]) => {
-      if (!project) throw new Error("工作台还没准备好");
+      syncDeckRef.current();
+      const proj = projectRef.current ?? project;
+      const keys = shotKeysRef.current.length ? shotKeysRef.current : shotKeys;
+      if (!proj) throw new Error("工作台还没准备好");
       return api.generateStoryboard({
         frames: indices.slice(0, 24).map((i) => ({
-          shotKey: shotKeys[i] ?? "",
-          title: project.shots[i]?.title ?? "",
-          prompt: framePrompt(project, project.shots[i] as ProjectShot, i),
-          ratio: project.ratio,
+          shotKey: keys[i] ?? "",
+          title: proj.shots[i]?.title ?? "",
+          prompt: framePrompt(proj, proj.shots[i] as ProjectShot, i),
+          ratio: proj.ratio,
         })),
       });
     },
@@ -1084,13 +1126,15 @@ export function App() {
   const [aiError, setAiError] = useState("");
   const aiFill = useMutation({
     mutationFn: (idea: string) => {
-      const total = (project?.shots ?? []).reduce((n, s) => n + (s.len || 0), 0);
+      syncDeckRef.current();
+      const proj = projectRef.current ?? project;
+      const total = (proj?.shots ?? []).reduce((n, s) => n + (s.len || 0), 0);
       return api.aiFillProject({
         idea,
-        ratio: project?.ratio || "16:9",
+        ratio: proj?.ratio || "16:9",
         durationSecs: Math.min(180, Math.max(3, Math.round(total * 10) / 10 || 20)),
-        resolution: project?.resolution || "1080P",
-        fps: project?.fps || 30,
+        resolution: proj?.resolution || "1080P",
+        fps: proj?.fps || 30,
       });
     },
     onSuccess: (data) => {
@@ -1107,8 +1151,9 @@ export function App() {
   });
   const openAiFill = () => {
     if (aiFill.isPending) return;
+    syncDeckRef.current();
     // 预填当前主题：用户多半已经把想法写在主题框里，确认或改一句即可。
-    setAiIdea((prev) => prev || (project?.theme ?? "").slice(0, 2000));
+    setAiIdea((prev) => prev || ((projectRef.current ?? project)?.theme ?? "").slice(0, 2000));
     setAiError("");
     setAiOpen(true);
   };
@@ -1217,11 +1262,21 @@ export function App() {
     document.head.appendChild(style);
 
     window.__museBuiltinFrames = [storyboardTrain1, storyboardTrain2, storyboardTrain3];
+    // 日落示例图只传 URL，工作台需要时才下载（v1.11.0 懒加载）。
+    window.__museArtUrl = sunsetArt;
+    window.__museArtThumbUrl = sunsetArtThumb;
+    // 事件桥（v1.11.0）：编辑通知只带版本号，自动保存标脏+防抖，
+    // 草稿同步 150ms 合并读引用，不再每秒深拷贝整份草稿。
+    window.__museDeckChanged = () => {
+      scheduleAutosaveRef.current();
+      scheduleSyncRef.current();
+    };
     try {
       startWorkbench();
     } catch (e) {
       setNotice(`工作台启动失败：${e instanceof Error ? e.message : "未知错误"}`);
     }
+    syncDeckRef.current();
 
     setMount(document.getElementById("aiMount"));
     setSbMount(document.getElementById("sbMount"));
@@ -1292,7 +1347,7 @@ export function App() {
             src={demo.resultUrl ?? undefined}
             controls
             playsInline
-            preload="metadata"
+            preload="none"
             aria-label={`${demoTitle(demo.prompt)} 视频`}
             style={{
               width: "100%",
@@ -1432,7 +1487,7 @@ export function App() {
   const doneCount = shotState.filter((x) => x === "已生成" || x === "参考图").length;
   const genCount = shotState.filter((x) => x === "生成中").length;
   const missing = shots.map((_, i) => i).filter((i) => shotState[i] === "未生成" || shotState[i] === "失败");
-  const builtinFrames = [storyboardTrain1, storyboardTrain2, storyboardTrain3];
+  const builtinFrames = [storyboardTrainThumb1, storyboardTrainThumb2, storyboardTrainThumb3];
   const shotThumb = shots.map((s, i) => {
     if (s.image) return s.image;
     const f = frameByKey.get(shotKeys[i] ?? "");
@@ -1544,6 +1599,8 @@ export function App() {
               <img
                 src={shotThumb[i]}
                 alt={`镜头 ${i + 1} 分镜图`}
+                loading="lazy"
+                decoding="async"
                 style={{
                   width: 44, height: 58, objectFit: "cover", borderRadius: 8,
                   border: "1px solid #303037", flex: "none", background: "#000",
@@ -2607,6 +2664,9 @@ function JobCard({
   onEnlarge: (video: HTMLVideoElement | null) => void;
 }) {
   const [confirming, setConfirming] = useState(false);
+  // 成片视频点击才挂载（v1.11.0）：加载再多成片，页面上也只有一个个
+  // 轻量占位，不再每条都挂 video 元素占解码器；放大播放不受影响。
+  const [mounted, setMounted] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const meta = `${job.ratio} · 约 ${Math.round(job.durationSecs)} 秒 · ${
     job.storyboardRefCount > 0 ? `带分镜图 ×${job.storyboardRefCount}` : "纯文字"
@@ -2628,6 +2688,9 @@ function JobCard({
         display: "flex",
         flexDirection: "column",
         gap: 8,
+        // 离屏成片卡跳过渲染，成片多了滚动也不掉帧。
+        contentVisibility: "auto",
+        containIntrinsicSize: "auto 300px",
       }}
     >
       <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
@@ -2722,15 +2785,42 @@ function JobCard({
 
       {job.status === "done" && job.resultUrl && !job.isDemo ? (
         <>
-          <video
-            ref={videoRef}
-            src={job.resultUrl}
-            controls
-            playsInline
-            preload="metadata"
-            aria-label={`成片 ${job.id}`}
-            style={{ width: "100%", borderRadius: 9, background: "#000" }}
-          />
+          {mounted ? (
+            <video
+              ref={videoRef}
+              src={job.resultUrl}
+              controls
+              playsInline
+              autoPlay
+              preload="auto"
+              aria-label={`成片 ${job.id}`}
+              style={{ width: "100%", borderRadius: 9, background: "#000" }}
+            />
+          ) : (
+            <button
+              type="button"
+              onClick={() => setMounted(true)}
+              aria-label={`播放成片 ${job.id}`}
+              style={{
+                width: "100%",
+                aspectRatio: job.ratio.replace(":", " / "),
+                maxHeight: 320,
+                borderRadius: 9,
+                background: "#000",
+                border: "1px solid #26262c",
+                color: "#ffb59d",
+                fontSize: 15,
+                fontWeight: 700,
+                cursor: "pointer",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 8,
+              }}
+            >
+              ▶ 播放成片
+            </button>
+          )}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button
               type="button"
