@@ -68,8 +68,9 @@ function compose(d,which=0){
   add('【基础参数】',['生成一段 '+total(d)+' 秒的'+(w===h?'方形':w>h?'横屏':'竖屏')+'视频，画幅 '+d.ratio+'，分辨率 '+d.resolution+'（'+w+' × '+h+'），帧率 '+d.fps+' FPS。'],2);
   for(let k of [1,2])add('【'+titles[k]+'】',describe(d,sections[k]),2);
   const cast=d.people.filter(p=>Object.values(p).some(nonempty)),castlines=[];
-  if(cast.length)castlines.push('人物数量：'+cast.length+' 人');
-  cast.forEach((p,i)=>castlines.push('人物 '+(i+1)+(p.name?' · '+p.name:'')+'\n'+describe(p,personDefs.slice(1)).join('\n')));
+  const humans=cast.filter(p=>!String(p.name||'').startsWith('视觉主体')).length;
+  if(cast.length)castlines.push(humans?'人物数量：'+humans+' 人':'人物数量：0 人（无人物出镜）');
+  cast.forEach((p,i)=>castlines.push((String(p.name||'').startsWith('视觉主体')?p.name:'人物 '+(i+1)+(p.name?' · '+p.name:''))+'\n'+describe(p,personDefs.slice(1)).join('\n')));
   if(nonempty(d.consistency))castlines.push('一致性要求：'+d.consistency.trim());
   add('【人物设定】',castlines,2);
   const shots=[];
@@ -102,6 +103,10 @@ function sample(n){
  Object.assign(d,{theme:'原始人膜拜 AI。六个原始人每听到一个新名字，就抛下正在膜拜的篝火，冲向右边的下一堆火。',style:'二维漫画',color:'蓝紫色夜景，篝火橙黄色暖光',texture:'欧美夸张漫画，粗黑描边，大头小身体',motion:'节奏紧凑，表情和动作富有弹性',time:'夜晚',place:'史前部落',front:'石块、低矮的灌木',middle:'四堆篝火从左向右依次排列，标志在火焰上方旋转',back:'星空、圆月、山脉、原始森林和兽皮帐篷',world:'火星上浮，标志随光晕缓缓转动',consistency:'六人始终赤脚，佩戴骨头项链，三人一侧。外貌、服装、数量不变。',voice:'六个音色不同的声音齐喊，狂热、滑稽',narration:'低沉男声，带空间混响。后三次从画面右侧传来。',ambient:'持续的木柴噼啪声，夜晚虫鸣',sound:'转头时的弹簧声、密集脚步声、滑跪声',music:'部落鼓点随每次转场逐渐加快',exclude:['人物外貌变化','字幕','水印','多余对白','镜头跳切','场景突变','多余肢体'],avoid:'四个标志不能融合或替换，旧的篝火必须继续燃烧。',message:'无脑跟风AI，别人说什么就信什么',purpose:'极度虔诚，瞬间叛变，再次极度虔诚。用重复的动作讽刺盲目追捧 AI 的现象。',ending:'全景中四堆火依旧燃烧，只有最右边的火堆挤满了人。'});
  d.people=['红发大胡子|黄色豹纹兽皮','黑发青色头带|蓝绿色兽皮','丸子头插白骨|红色豹纹兽皮','爆炸头，金色耳环|红色条纹兽皮','尖刺头戴羽毛|黄色兽皮','白发长须|紫色豹纹兽皮'].map((t,i)=>Object.assign(character(),{name:'族人 '+(i+1),look:t.split('|')[0],clothes:t.split('|')[1]}));
  d.shots=['Claude','Gemini','Grok','ChatGPT'].map((t,i)=>Object.assign(frame([4,5,5,6][i]),{title:t,size:i===3?'远景':'中远景',angle:'平视',move:['固定镜头','向右平移','向右平移','缓慢拉远'][i],action:['众人仰视第一堆火上方的橙色 Claude 放射状标志，举手欢呼，整齐磕头。','众人停住、转头，4.75 秒起身向右跑，6.55 秒在紫蓝色四角星前滑跪。','众人立即转头，9.59 秒向右飞奔，11.38 秒向银白的 Grok 标志跪拜。','14.58 秒飞奔，16.36 秒在白色 ChatGPT 标志前集体滑跪，18.12 秒镜头拉远，露出全部四堆火。'][i],face:i?'惊喜瞪眼，张嘴狂热呼喊':'双眼闪光，神情虔诚',lines:[.45,4,9,14][i]+' 秒旁白喊「'+t+'！」，'+[1.5,6.93,11.75,16.76][i]+' 秒众人齐喊「'+t+'！」',cut:i===3?'黑场收尾':'跟随转场'}));
+ }else if(n===2){
+ Object.assign(d,{theme:'火车窗外·出隧道。镜头坐在火车车厢里、火车前进方向的右手边，侧着拍右侧车窗，透过干净通透的车窗往外看：开头 0–4 秒窗外是幽暗的隧道内部，岩壁与隧道灯飞速掠过；第 4 秒火车冲出隧道，4–8 秒阳光涌入、视野豁然打开；8–20 秒整整 12 秒留给窗外空旷漂亮的野生世界——原始森林、远山、碧绿河流与云雾层层后退，充分展示。',ratio:'3:5',resolution:'1080P',fps:30,style:'电影写实',color:'隧道内冷灰与墨黑，出洞后转为通透的翡翠绿、晨光金与天空蓝，明暗反差强烈但不过曝',texture:'真实电影摄影质感；车窗玻璃非常干净、通透，没有污渍、水渍与倒影，窗外树冠、岩石与水面细节看得清清楚楚，轻微胶片颗粒',motion:'机位固定在车厢内右侧座位旁，只随车身轻微晃动；窗外景物飞速后退，0–4 秒隧道内压迫紧凑，第 4 秒出洞瞬间豁然打开，4–8 秒森林峡谷展开，8–20 秒舒展辽阔、充分展示原始森林全景',mood:'从压抑幽暗到豁然开朗，震撼、自由、治愈',time:'清晨，太阳刚升起',place:'行驶中的火车车厢内，右侧座位旁的车窗边；窗外先是群山深处的隧道（只停留开头 4 秒），第 4 秒冲出后是无人原始森林峡谷，8–20 秒持续展示森林、远山、河流与云雾',weather:'雨后初晴，薄雾与云海在林间缓缓流动，空气湿润通透',light:'0–4 秒隧道内只有间隔掠过的隧道灯与前方洞口的天光；第 4 秒出洞瞬间金色晨光涌入车窗，丁达尔光束穿过雾气与树冠；8–20 秒晨光持续洒满林海、远山与河面',front:'画面边缘的车窗框与一小段窗台、座椅靠背一角，始终稳定在画面边缘，提示这是车内视角；窗外近处先是隧道岩壁，出洞后是湿润的松枝与树冠从窗边掠过',middle:'干净通透的右侧车窗玻璃本身——无倒影、无污渍，窗外景色清晰锐利；隧道内是飞速后退的岩壁与一盏盏隧道灯拉成的光带',back:'8–20 秒层层叠叠望不到边的原始森林、远山、蜿蜒的碧绿河流与远处一道瀑布，天空开阔',layout:'竖屏构图：车窗占据画面绝大部分，窗框只在边缘露出一圈；窗外景物从画面前方（火车前进方向）涌来、向后方飞速退去，森林与远山铺满窗外',world:'云雾在林海上流动，飞鸟被火车惊起成群掠过窗外，河面反射晨光，树冠随风起伏如绿色海浪',consistency:'时间分配严格为 0–4 秒隧道内、4–8 秒冲出隧道、8–20 秒窗外原始森林全景，隧道内只给 4 秒，森林展示占大头；无主要人物，不出现任何人物面孔或身体；全程固定为车厢内、火车前进方向右手边的视角，侧着拍右侧车窗、透过车窗往外看，绝不切到车外；车窗框位置与形状全程稳定，玻璃始终干净通透、无倒影无污渍，窗外景色始终清晰。',voice:'无人物对白，无人声呼喊',narration:'无旁白，只用画面与环境声讲故事',ambient:'0–4 秒车厢内低沉的闷响与隧道回声；第 4 秒出洞后回声消失，4–20 秒风声、林海涛声、远处鸟鸣与隐约水声透过车窗涌入，8–20 秒森林环境声持续展开',sound:'车轮碾过钢轨的节奏声与车厢轻微晃动的细响，0–4 秒在隧道内被放大回荡，第 4 秒出洞瞬间回声骤然消失、空间打开',music:'0–4 秒低沉弦乐与鼓点在隧道内快速收紧，第 4 秒出洞瞬间转为开阔明亮的弦乐与钢琴，如阳光打开，8–20 秒保持开阔明亮',space:'0–4 秒声音是隧道内的狭窄混响，第 4 秒过渡到出洞后的开阔立体声场，8–20 秒鸟鸣分布在窗外远处、森林声场持续展开',sync:'0–4 秒洞口亮光在窗外前方变大时音乐与轰鸣同步收紧；第 4 秒冲出隧道的同一帧回声消失、音乐打开、鸟鸣进入；8–20 秒音画保持开阔舒展',exclude:['人物数量变化','面部变形','画面闪烁','画质模糊','过度曝光','过度运动模糊','物体变形','镜头跳切','镜头剧烈抖动','场景突变','道具凭空消失','背景穿帮','字幕','水印','文字说明','多余对白','无关音效'],avoid:'禁止车外视角、整列火车外观、鸟瞰航拍、跟随火车外景；禁止人物出镜或人物特写；禁止车窗玻璃脏污、水渍、雾气、倒影与反光遮挡窗外景色，禁止窗框变形或消失；禁止城市建筑、现代公路、桥梁高架、电线杆群；出洞瞬间允许短暂明亮，但禁止整屏过曝变白；禁止文字、字幕、标志与水印。',message:'穿过黑暗之后，世界豁然开朗',feeling:'压抑、期待、震撼、自由、释然',conflict:'开头仅 4 秒的幽暗隧道把窗外视野与声音都压缩到只剩前方一团越来越大的亮光，与洞外 8–20 秒辽阔明亮的原始森林全景形成极端反差',purpose:'让观众像坐在车窗边一样，在第 4 秒冲出隧道的一瞬间真切感到呼吸被打开：原来黑暗只是短短 4 秒的通道，8–20 秒出口外是望不到边的森林与自由。',ending:'8–20 秒镜头仍留在车窗边，窗外原始森林、河流与远山持续后退展开，画面停在云雾与无边林海上，余韵辽远。'});
+ d.people=[Object.assign(character(),{name:'视觉主体：右侧车窗与窗外世界（无主要人物）',look:'画面中不出现任何人物；主体是车厢右侧一扇干净通透的车窗，窗框只在画面边缘露出一圈，窗外景色清晰锐利',clothes:'深色车窗框与一小段窗台、座椅靠背一角，全程位置稳定不变',nature:'安静的旁观者视角，像乘客靠在窗边看世界扑面而来',signature:'干净通透无倒影的玻璃、飞速后退的隧道灯光带、出洞瞬间涌入的晨光'})];
+ d.shots=[Object.assign(frame(4),{title:'隧道内·窗外黑暗',size:'中景',angle:'侧视',move:'固定镜头',action:'0–4 秒只给隧道内 4 秒：镜头固定在车厢内右侧座位旁，侧着拍右侧车窗：窗外是幽暗的隧道内部，潮湿岩壁与一盏盏隧道灯拉成光带飞速向后掠过，车窗玻璃干净通透、没有倒影；前方洞口的亮光在窗外前方越来越大，亮得让人睁不开眼。',face:'无人物出镜，压迫感由黑暗、速度与逼近的亮光传递',change:'0–4 秒内洞口亮光快速由小变大，第 4 秒抵达洞口，隧道岩壁逐渐被洞外天光勾出轮廓',lines:'0–4 秒车厢闷响与钢轨节奏声在隧道里回荡，音乐快速收紧，第 4 秒准备打开',cut:'一镜到底',note:'一镜到底不切镜；机位始终在车内右侧，只随车身轻微晃动；隧道内只占开头 0–4 秒并保持真实昏暗，不要提前露出洞外风景，也不要把隧道段拖长，玻璃保持干净通透。'}),Object.assign(frame(4),{title:'冲出隧道瞬间',size:'全景',angle:'侧视',move:'缓慢推进',action:'4–8 秒：火车在第 4 秒冲出隧道的同一瞬间，阳光透过车窗涌入，窗外视野豁然开朗：镜头在车内缓慢推近车窗，薄雾与近处松枝从窗边掠过，辽阔的原始森林峡谷在窗外猛地展开，远山、河流与云海一下子铺满整扇窗。',face:'无人物出镜，震撼感由曝光打开与空间骤然变大传递',change:'窗外由墨黑转为通透的翡翠绿与晨光金，云雾与丁达尔光束显现，飞鸟成群惊起掠过窗外',lines:'第 4 秒隧道回声骤然消失，4–8 秒风声与鸟鸣涌入，音乐在这一帧打开',cut:'一镜到底',note:'4–8 秒的出洞展开是全片高潮，第 4 秒必须冲出隧道：允许短暂明亮，但禁止整屏过曝变白，窗外森林细节要立刻清晰可辨；不许切到车外。'}),Object.assign(frame(12),{title:'窗外原始森林全景',size:'大远景',angle:'侧视',move:'固定镜头',action:'8–20 秒整整 12 秒把时间都留给窗外原始森林：镜头仍留在车窗边，窗外空旷漂亮的野生世界持续后退展开：层层叠叠的原始森林、碧绿河流蜿蜒、远处瀑布垂落、云海在林间流动、远山连绵到天边，景色透过干净通透的玻璃看得清清楚楚，画面空旷壮丽、安静自由。',face:'无人物出镜，情绪落在辽阔与释然上',change:'8–20 秒晨光持续洒满林海，河面闪光，飞鸟远去，云雾缓缓漂移，森林、远山与河流层层展开',lines:'8–20 秒车轮声渐稳，只剩风声、鸟鸣与开阔的弦乐',cut:'淡入淡出',note:'这 12 秒充分展示森林、远山、河流与云雾，结尾停在窗外无边森林与远山上，窗框仍只在画面边缘；不要出现任何建筑、道路与人物，玻璃始终干净通透无倒影。'})];
  }else{
  Object.assign(d,{theme:'最后一束光。旅人赶在日落前登上山巅，在翻涌的云海中静静看着太阳落下。',style:'电影写实',color:'橙金色夕阳与深青阴影',time:'日落前',place:'薄雾笼罩的山谷',light:'逆光，温暖的轮廓光',front:'碎石、迎风摆动的小草',back:'层层山峦与太阳',consistency:'同一件红围巾贯穿全片',ambient:'山谷中的风声，偶有鸟鸣',music:'低音弦乐渐弱',purpose:'用一次停步表现释然。',exclude:['字幕','水印','画面闪烁','人物外貌变化']});
  d.people=[{...character(),name:'旅人',look:'短发，身材高瘦',clothes:'深色风衣，红围巾'}];
@@ -109,8 +114,8 @@ function sample(n){
  }return d
 }
 const key='yingxu.deck.v1',reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
-let d=sample(1),step=0,which=0,si=0,pi=0,snapshots=[],forward=[],lastEdit='',lastTime=0,tid,stimer,dirty=false;
-try{let saved=JSON.parse(localStorage.getItem(key));if(saved){d=normalize(saved.d);step=clamp(saved.step|0,0,7);si=clamp(saved.si|0,0,d.shots.length-1);pi=clamp(saved.pi|0,0,Math.max(0,d.people.length-1))}}catch{}
+let d=sample(2),step=0,which=0,si=0,pi=0,snapshots=[],forward=[],lastEdit='',lastTime=0,tid,stimer,dirty=false;
+try{let saved=JSON.parse(localStorage.getItem(key));if(saved){d=normalize(saved.d);step=clamp(saved.step|0,0,7);si=clamp(saved.si|0,0,d.shots.length-1);pi=clamp(saved.pi|0,0,Math.max(0,d.people.length-1));if(/^火车出隧道/.test(d.theme)){d=sample(2);step=0;si=0;pi=0}else if(/^火车窗外·出隧道/.test(d.theme)&&d.shots.length===3&&d.shots.map(s=>s.len).join(',')==='7,6,7'){const fix=o=>{for(let k in o){if(typeof o[k]==='string')o[k]=o[k].replaceAll('过了一会儿火车冲出隧道','第 4 秒火车冲出隧道').replaceAll('漫长幽暗的隧道','开头仅 4 秒的幽暗隧道').replaceAll('群山深处的长隧道','群山深处的隧道（只停留开头 4 秒）').replaceAll('前半段压迫紧凑，出洞瞬间豁然打开，后半段舒展辽阔','0–4 秒隧道内压迫紧凑，第 4 秒出洞瞬间豁然打开，4–8 秒森林峡谷展开，8–20 秒舒展辽阔、充分展示原始森林全景');else if(o[k]&&typeof o[k]==='object')fix(o[k])}};fix(d);d.shots.forEach((s,i)=>s.len=[4,4,12][i]);if(d.shots[2].title==='窗外原始森林')d.shots[2].title='窗外原始森林全景'}}}catch{}
 const ideas=['一位旅人在日落前登上山巅，风吹起红围巾，飞鸟掠过暮色中的山谷。','一只夜班送信的猫，穿过霓虹小巷，把一封迟到十年的信交到收件人手中。','六个原始人围着篝火膜拜旋转的 AI 标志，每次听到新名字便集体跑向右侧。','一场夏末的阵雨让两位老朋友在旧车站重逢。','一颗咖啡豆从高山庄园出发，最后变成清晨窗边的一杯热咖啡。'];
 function toast(t,undo=false){clearTimeout(tid);$('toast').innerHTML=esc(t)+(undo?'<button data-act="undo">撤销</button>':'');$('toast').classList.add('show');tid=setTimeout(()=>$('toast').classList.remove('show'),undo?4100:2800)}
 function savedStatus(t,err=false){for(let id of ['saveStatus','savemob']){$(id).classList.toggle('error',err);$(id).innerHTML=ic(err?'help':'checked')+esc(t)}}
@@ -188,7 +193,7 @@ function storyboard(){
  '<div class="strip" id="shotStrip">'+labels+iconBtn('addShot','plus','在当前镜头后新增')+'</div>'+
  '<div class="block"><div class="spread blockHead"><div class="row"><h3>镜头 '+pad(si+1)+'</h3></div><div class="row tiny">'+iconBtn('shift','up','前移镜头',-1,!si)+iconBtn('shift','down','后移镜头',1,si===d.shots.length-1)+iconBtn('cloneShot','copy','复制镜头')+iconBtn('removeShot','trash','删除镜头')+'</div></div>'+
  wrap('<div class="row" style="align-items:end"><div class="grow" style="min-width:0">'+field(v[0],prefix)+'</div><div class="field"><span>时长</span>'+stepper(s.len,'shot','镜头时长（秒）')+'</div></div>'+
- '<div class="photo" id="photo">'+(s.image?'<img src="'+s.image+'" alt="参考图">':'')+btn('image','mountain',s.image?'更换参考图':'添加参考图（可选）','')+(s.image?btn('removePhoto','trash','移除',''):'')+'</div>'+
+ '<div class="photo" id="photo">'+(s.image?'<img src="'+esc(s.image)+'" alt="参考图">':'')+btn('image','mountain',s.image?'更换参考图':'添加参考图（可选）','')+(s.image?btn('removePhoto','trash','移除',''):'')+'</div>'+
  wrap(['size','angle','move'].map((k,i)=>selectF(prefix+k,v[i+1][1],opt[k],'',true)).join(''),'grid3')+
  field(v[4],prefix,'long')+pair(field(v[5],prefix),field(v[6],prefix))+field(v[7],prefix,'long')+selectF(prefix+'cut','转场方式',opt.cut,'',true)+field(v[9],prefix),'blockBody stack')+'</div>'+
  '<div class="spread">'+btn('playHere','play','从这里预演','btn outline')+btn('addShot','plus','添加下个镜头','btn')+'</div><div class="reminder">'+ic('help')+'新增或复制镜头会平分当前镜头的时长。可手动修改秒数，总时长随之更新。</div>'
@@ -244,9 +249,25 @@ const canvas=$('screen'),ctx=canvas.getContext('2d'),land=new Image(),cache=new 
 let pos=0,playing=false,prev=0,showText=true,generated=false,videoURL='',rec=null,recStream=null,recCancelled=false,recTimer=0,lastDraw=-1000,elapsed=0,lastItem='',isVisible=true;
 function imageFor(s){
  if(!s.image)return land;
- if(!cache.has(s.image)){const im=new Image();im.onload=()=>draw();im.onerror=()=>{cache.set(s.image,land);toast('有参考图无法读取，暂时使用示例画面');draw()};im.src=s.image;cache.set(s.image,im)}
+ if(!cache.has(s.image)){const im=new Image();im.onload=()=>draw();im.onerror=()=>{cache.delete(s.image);toast('有参考图无法读取，暂时使用占位画面');draw()};im.src=s.image;cache.set(s.image,im)}
  return cache.get(s.image)
 }
+// 分镜图：shot_key 由项目+镜头内容哈希生成，内容改了 key 就变，旧图自动失效。
+function shotKey(i){const s=d.shots[i];const raw=JSON.stringify([d.theme,d.ratio,d.style,d.color,d.texture,d.time,d.place,d.weather,d.light,d.front,d.middle,d.back,d.layout,s.title,s.size,s.angle,s.move,s.action,s.face,s.change,s.note]);let h1=0x811c9dc5,h2=0x01000193;for(let k=0;k<raw.length;k++){h1=Math.imul(h1^raw.charCodeAt(k),0x01000193);h2=Math.imul(h2+raw.charCodeAt(k),0x85ebca6b)}return 'sb-'+(h1>>>0).toString(36)+'-'+(h2>>>0).toString(36)}
+const urlCache=new Map();
+function urlImage(url){if(!urlCache.has(url)){const im=new Image();im.onload=()=>draw();im.onerror=()=>urlCache.delete(url);im.src=url;urlCache.set(url,im)}return urlCache.get(url)}
+// 预演画面来源优先级：手动参考图 > 已生成分镜图 > 火车示例内置分镜图 > 日落示例图 > 中性占位。
+function frameFor(i,s){
+ if(s.image)return{im:imageFor(s),kind:'参考图'};
+ const gen=(window.__museStoryboardImages||{})[shotKey(i)];
+ if(gen)return{im:urlImage(gen),kind:'分镜图'};
+ if(/^火车窗外/.test(d.theme)&&window.__museBuiltinFrames&&window.__museBuiltinFrames[i])return{im:urlImage(window.__museBuiltinFrames[i]),kind:'分镜图'};
+ if(/^最后一束光/.test(d.theme))return{im:land,kind:'示例画面'};
+ return null
+}
+window.__museGetProject=()=>JSON.parse(JSON.stringify(d));
+window.__museShotKeys=()=>d.shots.map((s,i)=>shotKey(i));
+window.__museRefreshPreview=()=>{lastItem='';draw()};
 function fit(){
  let [w,h]=dimensions(d),scale=Math.min(1,1280/Math.max(w,h));w=Math.round(w*scale/2)*2;h=Math.round(h*scale/2)*2;
  if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
@@ -275,10 +296,30 @@ function frameAt(t){
  while(i<d.shots.length-1&&round(at+d.shots[i].len)<=t){at=round(at+d.shots[i].len);i++}
  return [i,clamp((t-at)/d.shots[i].len,0,1),at]
 }
+function paintPlaceholder(i,p,phase,alpha){
+ const s=d.shots[i],w=canvas.width,h=canvas.height,m=Math.min(w,h);
+ ctx.save();ctx.globalAlpha=alpha;
+ const g=ctx.createLinearGradient(0,0,0,h);g.addColorStop(0,'#232329');g.addColorStop(1,'#141417');ctx.fillStyle=g;ctx.fillRect(0,0,w,h);
+ ctx.strokeStyle='rgba(255,255,255,.14)';ctx.lineWidth=Math.max(1,m*.004);ctx.strokeRect(m*.07,m*.07,w-m*.14,h-m*.14);
+ ctx.beginPath();ctx.moveTo(m*.07,m*.07);ctx.lineTo(w-m*.07,h-m*.07);ctx.moveTo(w-m*.07,m*.07);ctx.lineTo(m*.07,h-m*.07);ctx.strokeStyle='rgba(255,255,255,.05)';ctx.stroke();
+ const font='"PingFang SC","Microsoft YaHei",sans-serif';
+ ctx.textAlign='center';
+ ctx.fillStyle='rgba(255,144,105,.9)';ctx.font='bold '+(m*.11)+'px monospace';ctx.fillText(pad(i+1),w/2,h*.40);
+ ctx.fillStyle='rgba(255,255,255,.92)';ctx.font='600 '+(m*.052)+'px '+font;
+ writeLines(s.title||'镜头 '+pad(i+1),w/2,h*.50,w*.72,1,m*.052);
+ ctx.fillStyle='rgba(255,255,255,.55)';ctx.font=(m*.04)+'px '+font;
+ const meta=[s.size,s.angle,s.move].filter(Boolean).join(' · ');
+ if(meta)ctx.fillText(meta,w/2,h*.585,w*.8);
+ ctx.fillStyle='rgba(255,255,255,.38)';ctx.font=(m*.034)+'px '+font;
+ ctx.fillText('点「生成分镜图」生成这一镜的画面',w/2,h*.655,w*.85);
+ ctx.textAlign='left';ctx.restore()
+}
 function paintScene(i,p,phase,alpha=1){
- const s=d.shots[i],w=canvas.width,h=canvas.height,im=imageFor(s);
- if(!im.naturalWidth||im.complete===false)return;
- const sky=!s.image;
+ const s=d.shots[i],w=canvas.width,h=canvas.height,frame=frameFor(i,s);
+ if(!frame)return paintPlaceholder(i,p,phase,alpha);
+ const im=frame.im;
+ if(!im.naturalWidth||im.complete===false)return paintPlaceholder(i,p,phase,alpha);
+ const sky=frame.kind==='示例画面';
  let scale=Math.max(w/im.naturalWidth,h/im.naturalHeight),t=p*p*(3-2*p);
  const movement=s.move||(!generated?'缓慢推进':'');
  let dx=0,dy=0,zoom=1;
@@ -289,7 +330,8 @@ function paintScene(i,p,phase,alpha=1){
  else if(movement==='手持镜头'){zoom=1.04;dx=w*.012*Math.sin(phase*8.61);dy=h*.011*Math.sin(phase*12)}
  else if(movement==='环绕运镜'){zoom=1.193;dx=w*.089*Math.sin(t*6.28);dy=h*.05*Math.cos(t*6.28)}
  if(!generated&&!playing)zoom=1.035+(reduce?0:.028*Math.sin(.36*phase));
- const crop=({'中远景':1.08,'中景':1.22,'中近景':1.37,'近景':1.62,'特写':1.91,'大特写':2.22})[s.size]||1;
+ const crop=sky?(({'中远景':1.08,'中景':1.22,'中近景':1.37,'近景':1.62,'特写':1.91,'大特写':2.22})[s.size]||1):1;
+ if(frame.kind==='分镜图'){zoom*=1.09;dx+=(.5-p)*w*.045}
  const wi=im.naturalWidth*scale*zoom*crop,hi=im.naturalHeight*scale*zoom*crop;
  let x=(w-wi)*(sky?(w/h<1?.34:crop>1.1?.275:.48):.5)+dx,y=(h-hi)*(sky?.54:.50)+dy;
  x=clamp(x,w-wi,0);y=clamp(y,h-hi,0);
@@ -339,10 +381,11 @@ function draw(){
   if(secondary){ctx.font=(fs*.81)+'px '+font;ctx.fillStyle='#fffc';writeLines(secondary,xx,base+fs*2.66,w-2*xx,1,fs*.81)}
   ctx.restore()
  }
- const state=i+'/'+generated+'/'+!!s.image;
+ const frame=frameFor(i,s),kind=frame?frame.kind:'分镜占位';
+ const state=i+'/'+generated+'/'+kind;
  if(state!==lastItem){
-  $('ptag').textContent=(s.image?'参考图':'示例画面')+(generated?' · 镜头 '+pad(i+1):'');
-  $('previewNote').textContent=generated?'本地分镜预演 · '+(s.image?'使用你的参考图。':'无参考图时使用示例山景。'):'本地分镜预演（画布动画，不是 AI 成片）。';
+  $('ptag').textContent=kind+(generated?' · 镜头 '+pad(i+1):'');
+  $('previewNote').textContent=kind==='分镜图'?'本地分镜预演 · 分镜图运镜，不是 AI 成片。':kind==='参考图'?'本地分镜预演 · 使用你的参考图，不是 AI 成片。':kind==='示例画面'?'本地分镜预演 · 示例画面，不是 AI 成片。':'本地分镜预演 · 还没有分镜图，点「生成分镜图」生成。';
   lastItem=state
  }
  $('scrub').value=pos;$('scrub').style.setProperty('--pos',100*pos/total(d)+'%');$('clock').textContent=tcode(Math.floor(pos));
@@ -411,10 +454,10 @@ async function copyText(all=false){
   if(ok)toast('提示词已复制');else{openDialog('手动复制','<p class="subtle">浏览器禁止访问剪贴板。请按 Ctrl / ⌘ C 复制。</p><textarea rows="10" id="manual" readonly>'+esc(v)+'</textarea>',true);$('manual').select()}
  }
 }
-function samples(){openDialog('载入示例','<div class="stack"><p class="subtle">示例会替换当前草稿。可随时撤销，或先保存项目。</p>'+btnSample('pickSample',0,'mountain','最后一束光','20 秒 · 3 个镜头 · 旅人、山谷与日落')+btnSample('pickSample',1,'film','原始人膜拜 AI','20 秒 · 4 个镜头 · 6 位角色 · 讽刺漫画')+'</div><div class="row rowEnd">'+btn('save','save','先保存当前项目','btn outline')+'</div>')}
+function samples(){openDialog('载入示例','<div class="stack"><p class="subtle">示例会替换当前草稿。可随时撤销，或先保存项目。</p>'+btnSample('pickSample',0,'mountain','最后一束光','20 秒 · 3 个镜头 · 旅人、山谷与日落')+btnSample('pickSample',1,'film','原始人膜拜 AI','20 秒 · 4 个镜头 · 6 位角色 · 讽刺漫画')+btnSample('pickSample',2,'mountain','火车窗外·出隧道','20 秒 · 3:5 竖屏 · 默认示例 · 车内右侧车窗、隧道与原始森林')+'</div><div class="row rowEnd">'+btn('save','save','先保存当前项目','btn outline')+'</div>')}
 function btnSample(a,v,ico,n,t){return '<button class="sample" data-act="'+a+'" data-v="'+v+'">'+ic(ico)+'<span><strong>'+esc(n)+'</strong><small>'+esc(t)+'</small></span></button>'}
 function replace(next,msg){remember();d=next;step=0;si=0;pi=0;which=0;closeDialog();clearPreview();paintAll();saveLater();scrollToForm();toast(msg,true)}
-function help(){openDialog('使用指南',wrap('<h3>只需一句话就能开始</h3><p class="subtle">填写主题后即可复制提示词。步骤可跳过，空白字段不会出现在结果中。也可以载入示例再修改。</p><h3>按镜头安排时间</h3><p class="subtle">第 5 步可以添加、复制和排序镜头。添加时平分当前时长，删除时把时间并入相邻镜头。修改总时长会按比例调整所有镜头。</p><h3>预演与成片</h3><p class="subtle">「生成视频」在本机把参考图、镜头文字和运镜合成无声预演，未连接 AI。未提供图片时使用日落示例。实际成片可直接拖入预览区，视频仅在当前会话中保留。</p><h3>保存与快捷键</h3><p class="subtle">输入自动保存在当前浏览器。下载 JSON 可跨设备继续编辑，项目中包含已压缩的参考图。Ctrl / ⌘ Enter 预演，Ctrl / ⌘ S 保存项目，Ctrl / ⌘ Z 撤销，空格控制播放，Esc 关闭浮窗。</p>'))}
+function help(){openDialog('使用指南',wrap('<h3>只需一句话就能开始</h3><p class="subtle">填写主题后即可复制提示词。步骤可跳过，空白字段不会出现在结果中。也可以载入示例再修改。</p><h3>按镜头安排时间</h3><p class="subtle">第 5 步可以添加、复制和排序镜头。添加时平分当前时长，删除时把时间并入相邻镜头。修改总时长会按比例调整所有镜头。</p><h3>预演与成片</h3><p class="subtle">「生成分镜图」按每个镜头的分镜脚本生成真实 AI 分镜图并保存；「本地分镜预演」用分镜图（或你上传的参考图）加运镜在本机播放，不是 AI 成片。没有分镜图的镜头显示中性占位。实际成片可直接拖入预览区，视频仅在当前会话中保留。</p><h3>保存与快捷键</h3><p class="subtle">输入自动保存在当前浏览器。下载 JSON 可跨设备继续编辑，项目中包含已压缩的参考图。Ctrl / ⌘ Enter 预演，Ctrl / ⌘ S 保存项目，Ctrl / ⌘ Z 撤销，空格控制播放，Esc 关闭浮窗。</p>'))}
 async function readPhoto(file){
  if(!file)return;let target=d.shots[si];const src=URL.createObjectURL(file);
  try{let im=new Image();im.src=src;await im.decode();let ratio=Math.min(1,1450/Math.max(im.width,im.height)),buf=document.createElement('canvas');buf.width=Math.max(1,Math.round(im.width*ratio));buf.height=Math.max(1,Math.round(im.height*ratio));buf.getContext('2d').drawImage(im,0,0,buf.width,buf.height);
@@ -477,7 +520,7 @@ const actions={
  neg:n=>edit(()=>d.exclude=d.exclude.includes(n)?d.exclude.filter(e=>e!==n):[...d.exclude,n]),usual:()=>edit(()=>d.exclude=Array.from(new Set([...d.exclude,'多余肢体','面部变形','画面闪烁','水印','多余对白'])),'已加入常用限制'),clearNeg:()=>edit(()=>d.exclude=[],'已清空选择'),
  tab:n=>{which=+n;updatePrompt();$('prompt').scrollTop=0;if($('bigPrompt'))$('bigPrompt').scrollTop=0},copy:()=>copyText(),copyAll:()=>copyText(true),fullPrompt,
  jump:()=>{closeDialog();$('out').scrollIntoView({behavior:reduce?'instant':'smooth'})},
- generate:()=>{if(window.__museGenerateVideo)window.__museGenerateVideo(txt(d,0),d.ratio,total(d));else toast('生成服务还没准备好，请稍后再试')},localPreview:()=>preview(),play:playState,playHere:()=>preview(start(d,si)),loadVideo:()=>$('videoFile').click(),resetPlayer:()=>{clearVideo();updatePlayer()},seekShot:n=>{generated=true;seek(start(d,+n));if(step===4){si=+n;renderForm(true);followStep();saveLater()}},
+ generate:()=>{if(!d.theme.trim()&&!d.shots.some(s=>s.title||s.action||s.image)){go(0);$('theme').focus();toast('提示词是空的：先写视频主题或载入示例，再点生成视频');return}if(window.__museGenerateVideo)window.__museGenerateVideo(txt(d,0),d.ratio,total(d));else toast('生成服务还没准备好，请稍后再试')},localPreview:()=>preview(),play:playState,playHere:()=>preview(start(d,si)),loadVideo:()=>$('videoFile').click(),resetPlayer:()=>{clearVideo();updatePlayer()},seekShot:n=>{generated=true;seek(start(d,+n));if(step===4){si=+n;renderForm(true);followStep();saveLater()}},
  subtitles:()=>{showText=!showText;generated=true;updatePlayer();toast(showText?'已显示分镜文字':'已隐藏分镜文字')},
  fullscreen:async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await $('stage').requestFullscreen()}catch{toast('当前浏览器不支持全屏')}},record:()=>openDialog('导出分镜预演','<p class="subtle">导出参考图与镜头运动组成的无声视频，使用当前分镜文字开关。预演规格为 '+canvas.width+' × '+canvas.height+'，最长边 1280 像素。预计耗时 '+total(d)+' 秒。</p><div class="row rowEnd">'+btn('close','','取消','btn ghost')+btn('capture','download','开始导出','btn hot')+'</div>'),
  capture:beginCapture,cancelRecord:()=>stopCapture(true)

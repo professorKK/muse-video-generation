@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { desc, eq } from "drizzle-orm";
+import { desc, eq, inArray } from "drizzle-orm";
 import * as schema from "./schema";
 
 const statusEnum = z.enum(["generating", "done", "failed"]);
@@ -12,6 +12,7 @@ const jobShape = z.object({
   status: statusEnum,
   resultUrl: z.string().nullable(),
   error: z.string().nullable(),
+  isDemo: z.boolean(),
   created_at: z.string(),
 });
 
@@ -34,7 +35,33 @@ async function jobToShape(ctx: Ctx, row: JobRow): Promise<z.infer<typeof jobShap
     status: row.status,
     resultUrl: row.resultBlobKey ? await safeBlobUrl(ctx, row.resultBlobKey) : null,
     error: row.error,
+    isDemo: row.isDemo,
     created_at: row.createdAt.toISOString(),
+  };
+}
+
+
+const frameShape = z.object({
+  id: z.number(),
+  shotKey: z.string(),
+  ratio: z.string(),
+  status: statusEnum,
+  imageUrl: z.string().nullable(),
+  error: z.string().nullable(),
+  updated_at: z.string(),
+});
+
+type FrameRow = typeof schema.storyboardFrames.$inferSelect;
+
+async function frameToShape(ctx: Ctx, row: FrameRow): Promise<z.infer<typeof frameShape>> {
+  return {
+    id: row.id,
+    shotKey: row.shotKey,
+    ratio: row.ratio,
+    status: row.status,
+    imageUrl: row.resultBlobKey ? await safeBlobUrl(ctx, row.resultBlobKey) : null,
+    error: row.error,
+    updated_at: row.updatedAt.toISOString(),
   };
 }
 
@@ -160,6 +187,28 @@ export const Actions = {
     },
   }),
 
+  pinDemo: defineAction({
+    description:
+      "Pins one finished generation job as the Demo shown at the top of the AI results panel; the pinned record is protected from deletion. Idempotent.",
+    request: z.object({ jobId: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean(), jobId: z.number().nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.jobs).where(eq(schema.jobs.id, args.jobId));
+      const row = rows[0];
+      if (!row || row.status !== "done" || !row.resultBlobKey) {
+        return { ok: false, jobId: null };
+      }
+      await db.update(schema.jobs).set({ isDemo: false });
+      await db
+        .update(schema.jobs)
+        .set({ isDemo: true, updatedAt: new Date() })
+        .where(eq(schema.jobs.id, args.jobId));
+      ctx.invalidateQueries();
+      return { ok: true, jobId: args.jobId };
+    },
+  }),
+
   deleteJob: defineAction({
     description: "Deletes one generation job record and its stored video file.",
     request: z.object({ id: z.number().int().positive() }),
@@ -168,6 +217,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.jobs).where(eq(schema.jobs.id, args.id));
       const row = rows[0];
+      if (row?.isDemo) throw new Error("这条成片是 Demo 展示，不能删除");
       if (row?.resultBlobKey) {
         await ctx.blobs.delete(row.resultBlobKey).catch(() => undefined);
       }
@@ -176,4 +226,169 @@ export const Actions = {
       return { ok: true as const };
     },
   }),
+  listStoryboard: defineAction({
+    description:
+      "Lists AI storyboard frames for the given shot keys, with playable image URLs and real generation status.",
+    request: z.object({
+      shotKeys: z.array(z.string().min(1).max(200)).max(64).default([]),
+    }),
+    response: z.object({ frames: z.array(frameShape) }),
+    async handler(ctx, args) {
+      if (!args.shotKeys.length) return { frames: [] };
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.storyboardFrames)
+        .where(inArray(schema.storyboardFrames.shotKey, args.shotKeys));
+      return { frames: await Promise.all(rows.map((row) => frameToShape(ctx, row))) };
+    },
+  }),
+
+  generateStoryboard: defineAction({
+    description:
+      "Generates one AI storyboard image per requested shot from its storyboard script and stores each as that shot's reference frame for the local preview; status is tracked per frame.",
+    request: z.object({
+      frames: z
+        .array(
+          z.object({
+            shotKey: z.string().min(1).max(200),
+            title: z.string().max(200).default(""),
+            prompt: z.string().trim().min(1).max(8000),
+            ratio: z.string().trim().min(1).max(20).default("16:9"),
+          }),
+        )
+        .min(1)
+        .max(24),
+    }),
+    response: z.object({ frames: z.array(frameShape) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows: FrameRow[] = [];
+      for (const f of args.frames) {
+        const existing = await db
+          .select()
+          .from(schema.storyboardFrames)
+          .where(eq(schema.storyboardFrames.shotKey, f.shotKey));
+        const old = existing[0];
+        if (old) {
+          if (old.resultBlobKey) {
+            await ctx.blobs.delete(old.resultBlobKey).catch(() => undefined);
+          }
+          const updated = await db
+            .update(schema.storyboardFrames)
+            .set({
+              prompt: f.prompt,
+              ratio: f.ratio,
+              status: "generating",
+              resultBlobKey: null,
+              error: null,
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.storyboardFrames.id, old.id))
+            .returning();
+          if (updated[0]) rows.push(updated[0]);
+        } else {
+          const inserted = await db
+            .insert(schema.storyboardFrames)
+            .values({ shotKey: f.shotKey, prompt: f.prompt, ratio: f.ratio, status: "generating" })
+            .returning();
+          if (inserted[0]) rows.push(inserted[0]);
+        }
+      }
+      if (!rows.length) throw new Error("创建分镜图任务失败，请重试");
+
+      const list = rows
+        .map((row, i) => {
+          const f = args.frames[i];
+          return [
+            `【分镜图 ${i + 1}/${rows.length}】frameId = ${row.id}，画幅比例 ${row.ratio}${f?.title ? `，镜头名「${f.title}」` : ""}`,
+            `提示词原样使用，不要改写：`,
+            row.prompt,
+          ].join("\n");
+        })
+        .join("\n\n");
+      const message = [
+        `请为「Muse视频生成」空间（slug: museshi-pin-sheng-cheng）生成 ${rows.length} 张分镜图，一张对应一个镜头，并逐张回存。`,
+        `每张用 media.image_gen 生成，size 按画幅比例选（例如 3:5 用 960x1600，9:16 用 900x1600，16:9 用 1600x900，1:1 用 1280x1280），提示词原样使用下面给定的，不要改写、不要加文字水印。`,
+        `每生成完一张，立刻调用该空间的 completeStoryboardFrame 动作回存：参数 frameId = 对应编号，mimeType 按实际文件（一般 "image/webp"），dataBase64 字段传 {"$file": "<生成的图片文件本地路径>"}。不要等全部生成完再一起回存。`,
+        `某一张生成失败（包括额度耗尽、被限流），调用 failStoryboardFrame 动作：参数 frameId = 对应编号，error 用中文写清真实失败原因；额度类错误把重置时间也写上。然后继续生成其余的。不要假装成功，不要拿别的图片充数。`,
+        `最多生成 ${rows.length} 张图片，不要多生成。`,
+        ``,
+        list,
+      ].join("\n");
+      const spawned = await ctx.agent.spawnTask(message, {
+        expectsAction: "completeStoryboardFrame",
+        dedupeKey: `muse-storyboard-${rows.map((r) => r.id).join("-")}-${crypto.randomUUID()}`,
+      });
+      if (spawned.ok) {
+        for (const row of rows) {
+          await db
+            .update(schema.storyboardFrames)
+            .set({ taskId: spawned.taskId, updatedAt: new Date() })
+            .where(eq(schema.storyboardFrames.id, row.id));
+        }
+      } else {
+        for (const row of rows) {
+          await db
+            .update(schema.storyboardFrames)
+            .set({
+              status: "failed",
+              error: spawned.error || "分镜图生成任务没能启动，请稍后再试",
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.storyboardFrames.id, row.id));
+        }
+      }
+      const fresh = await db
+        .select()
+        .from(schema.storyboardFrames)
+        .where(inArray(schema.storyboardFrames.id, rows.map((r) => r.id)));
+      ctx.invalidateQueries();
+      return { frames: await Promise.all(fresh.map((row) => frameToShape(ctx, row))) };
+    },
+  }),
+
+  completeStoryboardFrame: defineAction({
+    description:
+      "Callback for the background storyboard task: stores the finished storyboard image on its frame and marks it done.",
+    request: z.object({
+      frameId: z.number().int().positive(),
+      dataBase64: z.string().min(1),
+      mimeType: z.string().min(1).max(100).default("image/webp"),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const bytes = Buffer.from(args.dataBase64, "base64");
+      if (bytes.length === 0) throw new Error("分镜图文件是空的");
+      const key = `storyboard/${args.frameId}-${crypto.randomUUID()}`;
+      await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.storyboardFrames)
+        .set({ status: "done", resultBlobKey: key, error: null, updatedAt: new Date() })
+        .where(eq(schema.storyboardFrames.id, args.frameId));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  failStoryboardFrame: defineAction({
+    description:
+      "Callback for the background storyboard task: marks its frame failed with the given reason.",
+    request: z.object({
+      frameId: z.number().int().positive(),
+      error: z.string().min(1).max(1000),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.storyboardFrames)
+        .set({ status: "failed", error: args.error, updatedAt: new Date() })
+        .where(eq(schema.storyboardFrames.id, args.frameId));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
 } satisfies ActionsModule;
