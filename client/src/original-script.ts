@@ -121,9 +121,9 @@ const ideas=['一位旅人在日落前登上山巅，风吹起红围巾，飞鸟
 // 弹窗与服务端调用在 React 壳，经 window.__museAiFill 桥接。
 let aiFillBusy=false;
 function toast(t,undo=false){clearTimeout(tid);$('toast').innerHTML=esc(t)+(undo?'<button data-act="undo">撤销</button>':'');$('toast').classList.add('show');tid=setTimeout(()=>$('toast').classList.remove('show'),undo?4100:2800)}
-function savedStatus(t,err=false){for(let id of ['saveStatus','savemob']){$(id).classList.toggle('error',err);$(id).innerHTML=ic(err?'help':'checked')+esc(t)}}
+function savedStatus(t,err=false){for(let id of ['saveStatus','savemob']){$(id).classList.toggle('error',err);$(id).innerHTML=t?ic(err?'help':'checked')+esc(t):''}}
 function snapshot(){return {d:structuredClone(d),si,pi,step}}
-function persist(){clearTimeout(stimer);try{localStorage.setItem(key,JSON.stringify({d,si,pi,step}));dirty=false;savedStatus('已保存到本机')}catch{dirty=true;savedStatus('请手动保存项目',true)}}
+function persist(){clearTimeout(stimer);try{localStorage.setItem(key,JSON.stringify({d,si,pi,step}));dirty=false}catch{dirty=true;savedStatus('本机缓存失败',true)}}
 function saveLater(){dirty=true;clearTimeout(stimer);stimer=setTimeout(persist,380)}
 window.addEventListener('pagehide',()=>{if(dirty)persist()});
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&dirty)persist()});
@@ -275,6 +275,14 @@ window.__museShotKeys=()=>d.shots.map((s,i)=>shotKey(i));
 window.__museSetAiFillBusy=b=>{aiFillBusy=!!b;const el=document.querySelector('[data-act=aiFill]');if(el){el.disabled=aiFillBusy;el.innerHTML=ic('magic')+(aiFillBusy?'AI 补全中…':'AI 自动补全')}};
 window.__museApplyProject=proj=>{try{replace(normalize({...proj,version:1}),'AI 已补全八个步骤，可在此基础上修改');return true}catch{toast('补全结果格式不对，没有填入，当前草稿未改动');return false}};
 window.__museRefreshPreview=()=>{lastItem='';draw()};
+// 多项目库（v1.9.0）：React 壳经这些桥读写整份草稿 deck（{d,si,pi,step}，
+// 与本机缓存/JSON 文件同一格式）。切换项目时清掉撤销栈，避免撤销把上一个
+// 项目的内容带进当前项目并被自动保存覆盖；项目内编辑的撤销不受影响。
+window.__museGetDeck=()=>JSON.parse(JSON.stringify({d,si,pi,step}));
+window.__museBlankDeck=()=>({d:blank(),si:0,pi:0,step:0});
+window.__museLoadDeck=deck=>{try{d=normalize(deck.d);step=clamp(deck.step|0,0,7);si=clamp(deck.si|0,0,d.shots.length-1);pi=clamp(deck.pi|0,0,Math.max(0,d.people.length-1));snapshots=[];forward=[];lastEdit='';which=0;closeDialog();clearPreview();paintAll();persist();scrollToForm();return true}catch{return false}};
+window.__museSetSaveStatus=(t,err)=>savedStatus(t,!!err);
+window.__museToast=t=>toast(t);
 function fit(){
  let [w,h]=dimensions(d),scale=Math.min(1,1280/Math.max(w,h));w=Math.round(w*scale/2)*2;h=Math.round(h*scale/2)*2;
  if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
@@ -461,10 +469,10 @@ async function copyText(all=false){
   if(ok)toast('提示词已复制');else{openDialog('手动复制','<p class="subtle">浏览器禁止访问剪贴板。请按 Ctrl / ⌘ C 复制。</p><textarea rows="10" id="manual" readonly>'+esc(v)+'</textarea>',true);$('manual').select()}
  }
 }
-function samples(){openDialog('载入示例','<div class="stack"><p class="subtle">示例会替换当前草稿。可随时撤销，或先保存项目。</p>'+btnSample('pickSample',0,'mountain','最后一束光','20 秒 · 3 个镜头 · 旅人、山谷与日落')+btnSample('pickSample',1,'film','原始人膜拜 AI','20 秒 · 4 个镜头 · 6 位角色 · 讽刺漫画')+btnSample('pickSample',2,'mountain','火车窗外·出隧道','20 秒 · 3:5 竖屏 · 默认示例 · 车内右侧车窗、隧道与原始森林')+'</div><div class="row rowEnd">'+btn('save','save','先保存当前项目','btn outline')+'</div>')}
+function samples(){openDialog('载入示例','<div class="stack"><p class="subtle">示例会载入当前项目并替换当前草稿（自动保存到这个项目）。可随时撤销，或先新建一个项目再载入。</p>'+btnSample('pickSample',0,'mountain','最后一束光','20 秒 · 3 个镜头 · 旅人、山谷与日落')+btnSample('pickSample',1,'film','原始人膜拜 AI','20 秒 · 4 个镜头 · 6 位角色 · 讽刺漫画')+btnSample('pickSample',2,'mountain','火车窗外·出隧道','20 秒 · 3:5 竖屏 · 默认示例 · 车内右侧车窗、隧道与原始森林')+'</div><div class="row rowEnd">'+btn('save','save','先保存当前项目','btn outline')+'</div>')}
 function btnSample(a,v,ico,n,t){return '<button class="sample" data-act="'+a+'" data-v="'+v+'">'+ic(ico)+'<span><strong>'+esc(n)+'</strong><small>'+esc(t)+'</small></span></button>'}
 function replace(next,msg){remember();d=next;step=0;si=0;pi=0;which=0;closeDialog();clearPreview();paintAll();saveLater();scrollToForm();toast(msg,true)}
-function help(){openDialog('使用指南',wrap('<h3>只需一句话就能开始</h3><p class="subtle">填写主题后即可复制提示词。步骤可跳过，空白字段不会出现在结果中。也可以载入示例再修改。</p><h3>按镜头安排时间</h3><p class="subtle">第 5 步可以添加、复制和排序镜头。添加时平分当前时长，删除时把时间并入相邻镜头。修改总时长会按比例调整所有镜头。</p><h3>预演与成片</h3><p class="subtle">「生成分镜图」按每个镜头的分镜脚本生成真实 AI 分镜图并保存；「本地分镜预演」用分镜图（或你上传的参考图）加运镜在本机播放，不是 AI 成片。没有分镜图的镜头显示中性占位。实际成片可直接拖入预览区，视频仅在当前会话中保留。</p><h3>保存与快捷键</h3><p class="subtle">输入自动保存在当前浏览器。下载 JSON 可跨设备继续编辑，项目中包含已压缩的参考图。Ctrl / ⌘ Enter 预演，Ctrl / ⌘ S 保存项目，Ctrl / ⌘ Z 撤销，空格控制播放，Esc 关闭浮窗。</p>'))}
+function help(){openDialog('使用指南',wrap('<h3>只需一句话就能开始</h3><p class="subtle">填写主题后即可复制提示词。步骤可跳过，空白字段不会出现在结果中。也可以载入示例再修改。</p><h3>按镜头安排时间</h3><p class="subtle">第 5 步可以添加、复制和排序镜头。添加时平分当前时长，删除时把时间并入相邻镜头。修改总时长会按比例调整所有镜头。</p><h3>预演与成片</h3><p class="subtle">「生成分镜图」按每个镜头的分镜脚本生成真实 AI 分镜图并保存；「本地分镜预演」用分镜图（或你上传的参考图）加运镜在本机播放，不是 AI 成片。没有分镜图的镜头显示中性占位。实际成片可直接拖入预览区，视频仅在当前会话中保留。</p><h3>项目库与保存</h3><p class="subtle">顶栏「项目」打开项目库：可新建、切换、重命名、删除多个项目，编辑会自动保存到当前项目（顶栏显示已保存状态），切换/新建前也会先保存当前草稿；删除项目只删草稿，不删 AI 成片。下载 JSON 可跨设备继续编辑，项目中包含已压缩的参考图。Ctrl / ⌘ Enter 预演，Ctrl / ⌘ S 保存项目，Ctrl / ⌘ Z 撤销，空格控制播放，Esc 关闭浮窗。</p>'))}
 async function readPhoto(file){
  if(!file)return;let target=d.shots[si];const src=URL.createObjectURL(file);
  try{let im=new Image();im.src=src;await im.decode();let ratio=Math.min(1,1450/Math.max(im.width,im.height)),buf=document.createElement('canvas');buf.width=Math.max(1,Math.round(im.width*ratio));buf.height=Math.max(1,Math.round(im.height*ratio));buf.getContext('2d').drawImage(im,0,0,buf.width,buf.height);
@@ -509,7 +517,7 @@ document.addEventListener('drop',e=>{
 function toggleMenu(v){$('menu').hidden=!v;$('fileButton').setAttribute('aria-expanded',String(v))}
 const actions={
  go:n=>go(+n),steps:()=>openDialog('选择创作步骤','<div class="navlist">'+navHTML()+'</div><div class="row rowEnd">'+btn('help','help','使用指南','btn ghost')+btn('jump','text','查看提示词','btn')+'</div>'),
- new:()=>openDialog('新建项目','<p class="subtle">将开始一个空白项目。当前草稿可先保存为文件，也可以稍后撤销。</p><div class="row rowEnd">'+btn('save','save','保存当前项目','btn outline')+btn('confirmNew','plus','新建空白项目','btn light')+'</div>'),
+ new:()=>{if(window.__museNewProject)window.__museNewProject();else openDialog('新建项目','<p class="subtle">将开始一个空白项目。当前草稿可先保存为文件，也可以稍后撤销。</p><div class="row rowEnd">'+btn('save','save','保存当前项目','btn outline')+btn('confirmNew','plus','新建空白项目','btn light')+'</div>')},
  confirmNew:()=>replace(blank(),'已新建项目'),menu:()=>toggleMenu($('menu').hidden),save:saveJSON,open:()=>$('open').click(),confirmOpen:()=>{if(pending)replace(pending,'已打开项目');pending=null},txt:exportTXT,undo:()=>restore(true),redo:()=>restore(false),close:()=>rec?stopCapture(true):closeDialog(),help,samples,pickSample:n=>replace(sample(+n),'示例已载入'),
  aiFill:()=>{if(aiFillBusy)return;if(window.__museAiFill)window.__museAiFill();else toast('AI 自动补全还没准备好，稍后再试')},
  idea:()=>{openDialog('选一个故事起点',wrap('<p class="subtle">点击填入视频主题，其他设置不变。</p>'+ideas.map((text,i)=>btn('pickIdea','bulb',text,'sample',i)).join('')))},pickIdea:i=>{closeDialog();edit(()=>d.theme=ideas[+i],'主题已填入')},

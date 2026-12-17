@@ -1,5 +1,26 @@
 import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
+// 多项目库（v1.9.0）：每个项目一行，data 是八步草稿 deck 的 JSON
+// （{d, si, pi, step}，与本机缓存/JSON 文件同一格式）。title_auto 为真时
+// 标题随主题自动更新；用户重命名后置假，不再被主题覆盖。
+export const projects = sqliteTable("projects", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  title: text("title").notNull(),
+  titleAuto: integer("title_auto", { mode: "boolean" }).notNull().default(true),
+  // 主题摘要（列表展示用，避免为取主题解析整份草稿 JSON）。
+  theme: text("theme").notNull().default(""),
+  // 顶栏项目卡片顺序（v1.10.0）：拖动排序后按 0,1,2… 重写，刷新保持；
+  // 新建项目排到最后。自动保存/重命名不改顺序。
+  sortOrder: integer("sort_order").notNull().default(0),
+  data: text("data").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
 // 一次 AI 视频生成任务：提示词来自工作台当前完整提示词，成片存 blobs。
 export const jobs = sqliteTable("jobs", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -14,6 +35,10 @@ export const jobs = sqliteTable("jobs", {
   isDemo: integer("is_demo", { mode: "boolean" }).notNull().default(false),
   // 本次生成自动带入的分镜图参考张数（0 = 没有分镜图，只传了文字）。
   storyboardRefCount: integer("storyboard_ref_count").notNull().default(0),
+  // 所属项目（v1.9.0）：旧成片/Demo 为 null（未归属）；删项目不删成片，
+  // project_title 是生成时的项目名快照，项目删掉后仍能显示原归属。
+  projectId: integer("project_id"),
+  projectTitle: text("project_title"),
   error: text("error"),
   taskId: text("task_id"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })

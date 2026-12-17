@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { desc, eq, inArray } from "drizzle-orm";
+import { asc, count, desc, eq, inArray, lt, max } from "drizzle-orm";
 import { privilegedContracts } from "@space/privileged";
 import * as schema from "./schema";
 
@@ -15,6 +15,11 @@ const jobShape = z.object({
   error: z.string().nullable(),
   isDemo: z.boolean(),
   storyboardRefCount: z.number(),
+  // 所属项目（v1.9.0）：旧成片/Demo 为 null；项目已删时 projectDeleted
+  // 为真、projectTitle 是生成时的项目名快照。
+  projectId: z.number().nullable(),
+  projectTitle: z.string().nullable(),
+  projectDeleted: z.boolean(),
   created_at: z.string(),
 });
 
@@ -28,7 +33,11 @@ async function safeBlobUrl(ctx: Ctx, key: string): Promise<string | null> {
   }
 }
 
-async function jobToShape(ctx: Ctx, row: JobRow): Promise<z.infer<typeof jobShape>> {
+async function jobToShape(
+  ctx: Ctx,
+  row: JobRow,
+  currentProjectTitle?: string | null,
+): Promise<z.infer<typeof jobShape>> {
   return {
     id: row.id,
     prompt: row.prompt,
@@ -39,8 +48,31 @@ async function jobToShape(ctx: Ctx, row: JobRow): Promise<z.infer<typeof jobShap
     error: row.error,
     isDemo: row.isDemo,
     storyboardRefCount: row.storyboardRefCount,
+    projectId: row.projectId,
+    // 项目还在就显示当前项目名（重命名跟随），删了显示生成时快照。
+    projectTitle: currentProjectTitle ?? row.projectTitle,
+    projectDeleted: row.projectId != null && currentProjectTitle == null,
     created_at: row.createdAt.toISOString(),
   };
+}
+
+// 成片连同所属项目当前名一起查（左连接 projects，项目删了标题为 null）。
+async function jobsWithProject(ctx: Ctx, rows: JobRow[]) {
+  const ids = [...new Set(rows.map((r) => r.projectId).filter((v): v is number => v != null))];
+  const titles = new Map<number, string>();
+  if (ids.length) {
+    const db = ctx.db<typeof schema>();
+    const found = await db
+      .select({ id: schema.projects.id, title: schema.projects.title })
+      .from(schema.projects)
+      .where(inArray(schema.projects.id, ids));
+    for (const f of found) titles.set(f.id, f.title);
+  }
+  return Promise.all(
+    rows.map((row) =>
+      jobToShape(ctx, row, row.projectId != null ? (titles.get(row.projectId) ?? null) : null),
+    ),
+  );
 }
 
 
@@ -72,6 +104,51 @@ async function frameToShape(ctx: Ctx, row: FrameRow): Promise<z.infer<typeof fra
 }
 
 const okResponse = z.object({ ok: z.literal(true) });
+
+// 多项目库（v1.9.0）：data 是八步草稿 deck JSON（{d, si, pi, step}），
+// 与本机缓存、JSON 打开/保存同一格式。服务端只做结构校验后原样存，
+// 不改写用户草稿；校验不过如实报错，绝不存半成品。
+const projectSummaryShape = z.object({
+  id: z.number(),
+  title: z.string(),
+  titleAuto: z.boolean(),
+  theme: z.string(),
+  sortOrder: z.number(),
+  created_at: z.string(),
+  updated_at: z.string(),
+});
+type ProjectRow = typeof schema.projects.$inferSelect;
+function projectSummary(row: ProjectRow): z.infer<typeof projectSummaryShape> {
+  return {
+    id: row.id,
+    title: row.title,
+    titleAuto: row.titleAuto,
+    theme: row.theme,
+    sortOrder: row.sortOrder,
+    created_at: row.createdAt.toISOString(),
+    updated_at: row.updatedAt.toISOString(),
+  };
+}
+const deckData = z
+  .string()
+  .min(2)
+  .max(12_000_000)
+  .refine(
+    (raw) => {
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object") return false;
+        const deck = parsed as { d?: unknown };
+        if (!deck.d || typeof deck.d !== "object") return false;
+        const d = deck.d as { version?: unknown; shots?: unknown; people?: unknown };
+        return d.version === 1 && Array.isArray(d.shots) && d.shots.length > 0 && Array.isArray(d.people);
+      } catch {
+        return false;
+      }
+    },
+    { message: "项目草稿格式不正确，没有保存" },
+  );
+const projectTitleInput = z.string().trim().min(1).max(80);
 
 // AI 自动补全（v1.8.0，KK 要求）：用户用一段话说想法，AI 把八步流程
 // 全部补全成现有字段结构，用户再在此基础上修改。结构化生成 + 字段校验，
@@ -226,19 +303,55 @@ function fitShotLengths(lens: number[], totalSecs: number): number[] {
 
 export const Actions = {
   listJobs: defineAction({
-    description: "Lists AI video generation jobs, newest first, with playable result URLs.",
+    description:
+      "Lists AI video generation jobs newest first with cursor pagination (pass the previous nextCursor as cursor to load older films), each with its owning project.",
     request: z.object({
-      limit: z.number().int().positive().max(100).default(30),
+      limit: z.number().int().positive().max(50).default(10),
+      cursor: z.number().int().positive().optional(),
     }),
-    response: z.object({ jobs: z.array(jobShape) }),
+    response: z.object({
+      jobs: z.array(jobShape),
+      hasMore: z.boolean(),
+      nextCursor: z.number().nullable(),
+      total: z.number(),
+    }),
     async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const base = db.select().from(schema.jobs);
+      const rows = await (args.cursor
+        ? base.where(lt(schema.jobs.id, args.cursor))
+        : base
+      )
+        .orderBy(desc(schema.jobs.id))
+        .limit(args.limit + 1);
+      const page = rows.slice(0, args.limit);
+      const totals = await db.select({ n: count() }).from(schema.jobs);
+      return {
+        jobs: await jobsWithProject(ctx, page),
+        hasMore: rows.length > args.limit,
+        nextCursor: page.length ? (page[page.length - 1]?.id ?? null) : null,
+        total: totals[0]?.n ?? page.length,
+      };
+    },
+  }),
+
+  getDemoJob: defineAction({
+    description:
+      "Returns the pinned Demo film on its own, so it always shows no matter how many newer films exist.",
+    request: z.object({}),
+    response: z.object({ job: jobShape.nullable() }),
+    async handler(ctx) {
       const db = ctx.db<typeof schema>();
       const rows = await db
         .select()
         .from(schema.jobs)
+        .where(eq(schema.jobs.isDemo, true))
         .orderBy(desc(schema.jobs.id))
-        .limit(args.limit);
-      return { jobs: await Promise.all(rows.map((row) => jobToShape(ctx, row))) };
+        .limit(1);
+      const row = rows[0];
+      if (!row) return { job: null };
+      const shaped = await jobsWithProject(ctx, [row]);
+      return { job: shaped[0] ?? null };
     },
   }),
 
@@ -248,6 +361,9 @@ export const Actions = {
     privileged: [privilegedContracts.writeReferenceFrames],
     request: z.object({
       prompt: z.string().trim().min(1).max(20000),
+      // 所属项目（v1.9.0）：当前项目 id + 名字快照（重试旧成片时传原归属）。
+      projectId: z.number().int().positive().nullable().default(null),
+      projectTitle: z.string().trim().max(80).nullable().default(null),
       ratio: z.string().trim().min(1).max(20).default("16:9"),
       durationSecs: z.number().min(1).max(120).default(10),
       // 自动规则（无开关）：已有分镜图时客户端把当前分镜图一并提交，
@@ -270,6 +386,16 @@ export const Actions = {
       const refs = [...args.storyboardRefs]
         .sort((a, b) => a.shotIndex - b.shotIndex)
         .filter((r, i, all) => all.findIndex((x) => x.shotIndex === r.shotIndex) === i);
+      // 项目还在就以库里当前名为快照；项目已删（重试旧成片）保留传入的
+      // 原归属 id 与名字快照，成片列表显示「原项目（已删除）」。
+      let projectTitleSnapshot = args.projectTitle;
+      if (args.projectId != null) {
+        const found = await db
+          .select({ title: schema.projects.title })
+          .from(schema.projects)
+          .where(eq(schema.projects.id, args.projectId));
+        if (found[0]) projectTitleSnapshot = found[0].title;
+      }
       const inserted = await db
         .insert(schema.jobs)
         .values({
@@ -278,6 +404,8 @@ export const Actions = {
           durationSecs: args.durationSecs,
           status: "generating",
           storyboardRefCount: refs.length,
+          projectId: args.projectId,
+          projectTitle: projectTitleSnapshot,
         })
         .returning();
       const job = inserted[0];
@@ -310,7 +438,7 @@ export const Actions = {
             .where(eq(schema.jobs.id, job.id));
           const fresh = await db.select().from(schema.jobs).where(eq(schema.jobs.id, job.id));
           ctx.invalidateQueries();
-          return { job: await jobToShape(ctx, fresh[0] ?? job) };
+          return { job: await jobToShape(ctx, fresh[0] ?? job, projectTitleSnapshot) };
         }
       }
 
@@ -357,7 +485,7 @@ export const Actions = {
 
       const fresh = await db.select().from(schema.jobs).where(eq(schema.jobs.id, job.id));
       ctx.invalidateQueries();
-      return { job: await jobToShape(ctx, fresh[0] ?? job) };
+      return { job: await jobToShape(ctx, fresh[0] ?? job, projectTitleSnapshot) };
     },
   }),
 
@@ -616,6 +744,183 @@ export const Actions = {
         .where(eq(schema.storyboardFrames.id, args.frameId));
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  // 多项目库（v1.9.0，KK 要求真正的多项目库）：八步草稿存服务端，
+  // 顶栏列表新建/切换/重命名/删除；删项目只删草稿，不动成片。
+  listProjects: defineAction({
+    description: "Lists saved storyboard projects in top-bar card order (drag-to-reorder order; summaries only, no draft bodies).",
+    request: z.object({}),
+    response: z.object({ projects: z.array(projectSummaryShape) }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.projects)
+        .orderBy(asc(schema.projects.sortOrder), desc(schema.projects.updatedAt), asc(schema.projects.id));
+      return { projects: rows.map(projectSummary) };
+    },
+  }),
+
+  getProject: defineAction({
+    description: "Returns one saved project's full eight-step draft JSON for opening it in the workspace.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({
+      project: projectSummaryShape.extend({ data: z.string() }).nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.projects)
+        .where(eq(schema.projects.id, args.id));
+      const row = rows[0];
+      return { project: row ? { ...projectSummary(row), data: row.data } : null };
+    },
+  }),
+
+  createProject: defineAction({
+    description: "Creates a new saved storyboard project from a draft JSON (also used to migrate the pre-library local draft as the first project).",
+    request: z.object({
+      title: projectTitleInput,
+      titleAuto: z.boolean().default(true),
+      theme: z.string().max(500).default(""),
+      data: deckData,
+      // 首次迁移本机草稿时为真：两个标签页/设备同时首次打开、草稿
+      // 完全相同时只建一个项目；草稿不同则各建一个，不丢任何一份。
+      onlyIfEmpty: z.boolean().default(false),
+    }),
+    response: z.object({ project: projectSummaryShape }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      if (args.onlyIfEmpty) {
+        const existing = await db.select().from(schema.projects);
+        const same = existing.find((row) => row.data === args.data);
+        if (same) return { project: projectSummary(same) };
+      }
+      // 新项目卡片排到最后（像浏览器新标签）；当前项目始终在顶栏露出。
+      const top = await db
+        .select({ m: max(schema.projects.sortOrder) })
+        .from(schema.projects);
+      const inserted = await db
+        .insert(schema.projects)
+        .values({
+          title: args.title,
+          titleAuto: args.titleAuto,
+          theme: args.theme.slice(0, 500),
+          sortOrder: (top[0]?.m ?? -1) + 1,
+          data: args.data,
+        })
+        .returning();
+      const row = inserted[0];
+      if (!row) throw new Error("创建项目失败，请重试");
+      ctx.invalidateQueries();
+      return { project: projectSummary(row) };
+    },
+  }),
+
+  saveProject: defineAction({
+    description: "Auto-saves the current project's eight-step draft JSON (debounced by the client); title only updates for auto-titled projects.",
+    request: z.object({
+      id: z.number().int().positive(),
+      title: projectTitleInput.optional(),
+      theme: z.string().max(500).default(""),
+      data: deckData,
+    }),
+    response: z.object({ project: projectSummaryShape }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.projects)
+        .where(eq(schema.projects.id, args.id));
+      const row = rows[0];
+      if (!row) throw new Error("这个项目已经不在项目库里了，草稿还保存在本机");
+      const updated = await db
+        .update(schema.projects)
+        .set({
+          // 手动重命名过的标题不被自动保存覆盖。
+          ...(args.title && row.titleAuto ? { title: args.title } : {}),
+          theme: args.theme.slice(0, 500),
+          data: args.data,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.projects.id, args.id))
+        .returning();
+      const fresh = updated[0] ?? row;
+      ctx.invalidateQueries();
+      return { project: projectSummary(fresh) };
+    },
+  }),
+
+  renameProject: defineAction({
+    description: "Renames a saved project; the new name is kept and no longer follows theme edits.",
+    request: z.object({
+      id: z.number().int().positive(),
+      title: projectTitleInput,
+    }),
+    response: z.object({ project: projectSummaryShape }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const updated = await db
+        .update(schema.projects)
+        .set({ title: args.title, titleAuto: false, updatedAt: new Date() })
+        .where(eq(schema.projects.id, args.id))
+        .returning();
+      const row = updated[0];
+      if (!row) throw new Error("这个项目已经不在项目库里了");
+      ctx.invalidateQueries();
+      return { project: projectSummary(row) };
+    },
+  }),
+
+  deleteProject: defineAction({
+    description: "Deletes one saved project's draft only; its generated films are kept and keep showing the former project name.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.projects).where(eq(schema.projects.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  reorderProjects: defineAction({
+    description:
+      "Persists the top-bar project card order after drag-to-reorder: pass every project id in the new order.",
+    request: z.object({
+      ids: z.array(z.number().int().positive()).min(1).max(500),
+    }),
+    response: z.object({ projects: z.array(projectSummaryShape) }),
+    async handler(ctx, args) {
+      if (new Set(args.ids).size !== args.ids.length) {
+        throw new Error("项目顺序里有重复，没有保存排序");
+      }
+      const db = ctx.db<typeof schema>();
+      const existing = await db
+        .select({ id: schema.projects.id })
+        .from(schema.projects);
+      const existingIds = new Set(existing.map((r) => r.id));
+      if (
+        existingIds.size !== args.ids.length ||
+        args.ids.some((id) => !existingIds.has(id))
+      ) {
+        throw new Error("项目列表已变化，刷新后再拖动排序");
+      }
+      for (let i = 0; i < args.ids.length; i++) {
+        await db
+          .update(schema.projects)
+          .set({ sortOrder: i })
+          .where(eq(schema.projects.id, args.ids[i] as number));
+      }
+      const rows = await db
+        .select()
+        .from(schema.projects)
+        .orderBy(asc(schema.projects.sortOrder), asc(schema.projects.id));
+      ctx.invalidateQueries();
+      return { projects: rows.map(projectSummary) };
     },
   }),
 
