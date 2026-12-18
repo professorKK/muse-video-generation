@@ -837,6 +837,86 @@ export const Actions = {
     },
   }),
 
+  // 项目导入还原分镜图（v1.12.0，KK 要求导入后完整还原成一个项目）：
+  // 导出文件里带的已生成分镜图按 shot_key 回存 blobs，导入的项目打开
+  // 就能看到分镜图、生成视频也能自动带入。已有同 key 的完成图不覆盖
+  // （内容哈希相同即同一镜头），生成中/失败的旧帧才替换。
+  restoreStoryboardFrames: defineAction({
+    description:
+      "Restores storyboard frame images carried inside an imported project file, keyed by shot key, so the imported project shows its storyboard images again; existing finished frames for the same shot are kept.",
+    request: z.object({
+      frames: z
+        .array(
+          z.object({
+            shotKey: z.string().min(1).max(200),
+            title: z.string().max(200).default(""),
+            ratio: z.string().trim().min(1).max(20).default("16:9"),
+            isDemo: z.boolean().default(false),
+            mimeType: z.enum(["image/webp", "image/png", "image/jpeg", "image/gif"]),
+            dataBase64: z.string().min(1).max(16_000_000),
+          }),
+        )
+        .min(1)
+        .max(24),
+    }),
+    response: z.object({ restored: z.number(), kept: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      let restored = 0;
+      let kept = 0;
+      for (const f of args.frames) {
+        const bytes = Buffer.from(f.dataBase64, "base64");
+        if (bytes.length === 0 || bytes.length > 12_000_000) {
+          throw new Error(`镜头「${f.title || f.shotKey}」的分镜图文件不对，没有还原`);
+        }
+        const existing = await db
+          .select({
+            id: schema.storyboardFrames.id,
+            status: schema.storyboardFrames.status,
+            resultBlobKey: schema.storyboardFrames.resultBlobKey,
+          })
+          .from(schema.storyboardFrames)
+          .where(eq(schema.storyboardFrames.shotKey, f.shotKey));
+        const old = existing[0];
+        if (old?.status === "done" && old.resultBlobKey) {
+          kept += 1;
+          continue;
+        }
+        const key = `storyboard/${f.shotKey}-${crypto.randomUUID()}`;
+        await ctx.blobs.put(key, bytes, { contentType: f.mimeType });
+        if (old) {
+          if (old.resultBlobKey) {
+            await ctx.blobs.delete(old.resultBlobKey).catch(() => undefined);
+          }
+          await db
+            .update(schema.storyboardFrames)
+            .set({
+              prompt: `导入项目时还原的分镜图${f.title ? `（镜头「${f.title}」）` : ""}`,
+              ratio: f.ratio,
+              status: "done",
+              resultBlobKey: key,
+              isDemo: f.isDemo,
+              error: null,
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.storyboardFrames.id, old.id));
+        } else {
+          await db.insert(schema.storyboardFrames).values({
+            shotKey: f.shotKey,
+            prompt: `导入项目时还原的分镜图${f.title ? `（镜头「${f.title}」）` : ""}`,
+            ratio: f.ratio,
+            status: "done",
+            resultBlobKey: key,
+            isDemo: f.isDemo,
+          });
+        }
+        restored += 1;
+      }
+      ctx.invalidateQueries();
+      return { restored, kept };
+    },
+  }),
+
   // 多项目库（v1.9.0，KK 要求真正的多项目库）：八步草稿存服务端，
   // 顶栏列表新建/切换/重命名/删除；删项目只删草稿，不动成片。
   listProjects: defineAction({

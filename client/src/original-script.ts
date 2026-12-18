@@ -495,10 +495,10 @@ async function copyText(all=false){
   if(ok)toast('提示词已复制');else{openDialog('手动复制','<p class="subtle">浏览器禁止访问剪贴板。请按 Ctrl / ⌘ C 复制。</p><textarea rows="10" id="manual" readonly>'+esc(v)+'</textarea>',true);$('manual').select()}
  }
 }
-function samples(){openDialog('载入示例','<div class="stack"><p class="subtle">示例会载入当前项目并替换当前草稿（自动保存到这个项目）。可随时撤销，或先新建一个项目再载入。</p>'+btnSample('pickSample',0,'mountain','最后一束光','20 秒 · 3 个镜头 · 旅人、山谷与日落')+btnSample('pickSample',1,'film','原始人膜拜 AI','20 秒 · 4 个镜头 · 6 位角色 · 讽刺漫画')+btnSample('pickSample',2,'mountain','火车窗外·出隧道','20 秒 · 3:5 竖屏 · 默认示例 · 车内右侧车窗、隧道与原始森林')+'</div><div class="row rowEnd">'+btn('save','save','先保存当前项目','btn outline')+'</div>')}
+function samples(){openDialog('载入示例','<div class="stack"><p class="subtle">示例会载入当前项目并替换当前草稿（自动保存到这个项目）。可随时撤销，或先新建一个项目再载入。</p>'+btnSample('pickSample',0,'mountain','最后一束光','20 秒 · 3 个镜头 · 旅人、山谷与日落')+btnSample('pickSample',1,'film','原始人膜拜 AI','20 秒 · 4 个镜头 · 6 位角色 · 讽刺漫画')+btnSample('pickSample',2,'mountain','火车窗外·出隧道','20 秒 · 3:5 竖屏 · 默认示例 · 车内右侧车窗、隧道与原始森林')+'</div><div class="row rowEnd">'+btn('exportProject','download','先导出当前项目','btn outline')+'</div>')}
 function btnSample(a,v,ico,n,t){return '<button class="sample" data-act="'+a+'" data-v="'+v+'">'+ic(ico)+'<span><strong>'+esc(n)+'</strong><small>'+esc(t)+'</small></span></button>'}
 function replace(next,msg){remember();d=next;step=0;si=0;pi=0;which=0;closeDialog();clearPreview();paintAll();saveLater();scrollToForm();toast(msg,true)}
-function help(){openDialog('使用指南',wrap('<h3>只需一句话就能开始</h3><p class="subtle">填写主题后即可复制提示词。步骤可跳过，空白字段不会出现在结果中。也可以载入示例再修改。</p><h3>按镜头安排时间</h3><p class="subtle">第 5 步可以添加、复制和排序镜头。添加时平分当前时长，删除时把时间并入相邻镜头。修改总时长会按比例调整所有镜头。</p><h3>预演与成片</h3><p class="subtle">「生成分镜图」按每个镜头的分镜脚本生成真实 AI 分镜图并保存；「本地分镜预演」用分镜图（或你上传的参考图）加运镜在本机播放，不是 AI 成片。没有分镜图的镜头显示中性占位。实际成片可直接拖入预览区，视频仅在当前会话中保留。</p><h3>项目库与保存</h3><p class="subtle">顶栏「项目」打开项目库：可新建、切换、重命名、删除多个项目，编辑会自动保存到当前项目（顶栏显示已保存状态），切换/新建前也会先保存当前草稿；删除项目只删草稿，不删 AI 成片。下载 JSON 可跨设备继续编辑，项目中包含已压缩的参考图。Ctrl / ⌘ Enter 预演，Ctrl / ⌘ S 保存项目，Ctrl / ⌘ Z 撤销，空格控制播放，Esc 关闭浮窗。</p>'))}
+function help(){openDialog('使用指南',wrap('<h3>只需一句话就能开始</h3><p class="subtle">填写主题后即可复制提示词。步骤可跳过，空白字段不会出现在结果中。也可以载入示例再修改。</p><h3>按镜头安排时间</h3><p class="subtle">第 5 步可以添加、复制和排序镜头。添加时平分当前时长，删除时把时间并入相邻镜头。修改总时长会按比例调整所有镜头。</p><h3>预演与成片</h3><p class="subtle">「生成分镜图」按每个镜头的分镜脚本生成真实 AI 分镜图并保存；「本地分镜预演」用分镜图（或你上传的参考图）加运镜在本机播放，不是 AI 成片。没有分镜图的镜头显示中性占位。实际成片可直接拖入预览区，视频仅在当前会话中保留。</p><h3>项目库与保存</h3><p class="subtle">顶栏「项目」打开项目库：可新建、切换、重命名、删除多个项目，编辑会自动保存到当前项目（顶栏显示已保存状态），切换/新建前也会先保存当前草稿；删除项目只删草稿，不删 AI 成片。「导出项目」把整个项目（八步内容、参考图与分镜图）导出成一个文件，在另一个 Muse 的这个空间点「导入项目」选这个文件即可完整还原成一个新项目，不覆盖现有项目。Ctrl / ⌘ Enter 预演，Ctrl / ⌘ S 导出项目，Ctrl / ⌘ Z 撤销，空格控制播放，Esc 关闭浮窗。</p>'))}
 async function readPhoto(file){
  if(!file)return;let target=d.shots[si];const src=URL.createObjectURL(file);
  try{let im=new Image();im.src=src;await im.decode();let ratio=Math.min(1,1450/Math.max(im.width,im.height)),buf=document.createElement('canvas');buf.width=Math.max(1,Math.round(im.width*ratio));buf.height=Math.max(1,Math.round(im.height*ratio));buf.getContext('2d').drawImage(im,0,0,buf.width,buf.height);
@@ -543,8 +543,8 @@ document.addEventListener('drop',e=>{
 function toggleMenu(v){$('menu').hidden=!v;$('fileButton').setAttribute('aria-expanded',String(v))}
 const actions={
  go:n=>go(+n),steps:()=>openDialog('选择创作步骤','<div class="navlist">'+navHTML()+'</div><div class="row rowEnd">'+btn('help','help','使用指南','btn ghost')+btn('jump','text','查看提示词','btn')+'</div>'),
- new:()=>{if(window.__museNewProject)window.__museNewProject();else openDialog('新建项目','<p class="subtle">将开始一个空白项目。当前草稿可先保存为文件，也可以稍后撤销。</p><div class="row rowEnd">'+btn('save','save','保存当前项目','btn outline')+btn('confirmNew','plus','新建空白项目','btn light')+'</div>')},
- confirmNew:()=>replace(blank(),'已新建项目'),menu:()=>toggleMenu($('menu').hidden),save:saveJSON,open:()=>$('open').click(),confirmOpen:()=>{if(pending)replace(pending,'已打开项目');pending=null},txt:exportTXT,undo:()=>restore(true),redo:()=>restore(false),close:()=>rec?stopCapture(true):closeDialog(),help,samples,pickSample:n=>replace(sample(+n),'示例已载入'),
+ new:()=>{if(window.__museNewProject)window.__museNewProject();else openDialog('新建项目','<p class="subtle">将开始一个空白项目。当前草稿可先保存为文件，也可以稍后撤销。</p><div class="row rowEnd">'+btn('exportProject','download','导出当前项目','btn outline')+btn('confirmNew','plus','新建空白项目','btn light')+'</div>')},
+ confirmNew:()=>replace(blank(),'已新建项目'),menu:()=>toggleMenu($('menu').hidden),save:saveJSON,open:()=>$('open').click(),importProject:()=>{if(window.__museImportProject)window.__museImportProject();else toast('导入项目还没准备好，稍后再试')},exportProject:()=>{if(window.__museExportProject)window.__museExportProject();else saveJSON()},confirmOpen:()=>{if(pending)replace(pending,'已打开项目');pending=null},txt:exportTXT,undo:()=>restore(true),redo:()=>restore(false),close:()=>rec?stopCapture(true):closeDialog(),help,samples,pickSample:n=>replace(sample(+n),'示例已载入'),
  aiFill:()=>{if(aiFillBusy)return;if(window.__museAiFill)window.__museAiFill();else toast('AI 自动补全还没准备好，稍后再试')},
  idea:()=>{openDialog('选一个故事起点',wrap('<p class="subtle">点击填入视频主题，其他设置不变。</p>'+ideas.map((text,i)=>btn('pickIdea','bulb',text,'sample',i)).join('')))},pickIdea:i=>{closeDialog();edit(()=>d.theme=ideas[+i],'主题已填入')},
  ratio:r=>{closeDialog();edit(()=>d.ratio=r)},ratioMore:()=>openDialog('选择画面比例','<div class="chips">'+ratios.map(r=>selected('ratio',r,r,r===d.ratio)).join('')+'</div>'),
@@ -578,7 +578,7 @@ document.addEventListener('keydown',e=>{
  if(e.key==='Escape')toggleMenu(false);if($('dialog').open||e.isComposing||rec)return;
  const mod=e.metaKey||e.ctrlKey,tag=e.target.tagName.toLowerCase(),typing=['textarea','input','select'].includes(tag);
  if(mod&&e.key==='Enter'){e.preventDefault();preview();return}
- if(mod&&e.key.toLowerCase()==='s'){e.preventDefault();saveJSON();return}
+ if(mod&&e.key.toLowerCase()==='s'){e.preventDefault();if(window.__museExportProject)window.__museExportProject();else saveJSON();return}
  if(mod&&['z','y'].includes(e.key.toLowerCase())&&!typing){e.preventDefault();restore(!e.shiftKey&&e.key.toLowerCase()==='z');return}
  if(typing)return;
  if(e.key==='?'){e.preventDefault();help()}

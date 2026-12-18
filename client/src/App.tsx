@@ -64,6 +64,152 @@ function deriveTitle(theme: string): string {
   const head = (theme ?? "").split(/[。；：\n]/)[0]?.trim() ?? "";
   return head ? head.slice(0, 24) : "未命名项目";
 }
+
+// 项目导入/导出（v1.12.0，KK 要求）：导出成一个文件，别的 Muse 的
+// 「Muse视频生成」空间导入后完整还原成一个新项目——八步全部内容
+// （基础参数/画面风格/场景环境/人物设定/分镜脚本/声音设计/负向提示词/
+// 核心创意）、镜头手动参考图（在 deck 里）、已生成的分镜图（单独带上，
+// 导入时按 shot_key 还原）与项目名都进文件；导入不覆盖现有项目，
+// 而是新建一个项目并切过去。旧版「保存 JSON」的裸项目文件、整份 deck
+// 文件也能导入（兼容以前导出的文件）。
+const APP_VERSION = "v1.12.0";
+const PROJECT_FILE_FORMAT = "muse-video-project";
+
+type ExportedFrame = {
+  shotIndex: number;
+  shotKey: string;
+  title: string;
+  ratio: string;
+  isDemo: boolean;
+  mimeType: "image/webp" | "image/png" | "image/jpeg" | "image/gif";
+  dataBase64: string;
+};
+type ParsedImport = {
+  title: string | null;
+  titleAuto: boolean;
+  deck: Deck;
+  frames: ExportedFrame[];
+};
+
+// 与工作台 shotKey 同一算法（original-script.ts），导出非当前项目、
+// 导入还原分镜图时按镜头内容算 key，必须保持一致。
+function computeShotKey(d: Record<string, unknown>, s: Record<string, unknown>): string {
+  const raw = JSON.stringify([
+    d.theme, d.ratio, d.style, d.color, d.texture, d.time, d.place, d.weather,
+    d.light, d.front, d.middle, d.back, d.layout,
+    s.title, s.size, s.angle, s.move, s.action, s.face, s.change, s.note,
+  ]);
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let k = 0; k < raw.length; k++) {
+    h1 = Math.imul(h1 ^ raw.charCodeAt(k), 0x01000193);
+    h2 = Math.imul(h2 + raw.charCodeAt(k), 0x85ebca6b);
+  }
+  return `sb-${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}`;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+// 把任意一层包装解到 deck：新版导出文件 {format, project, deck,
+// storyboardFrames}、整份 deck {d, si, pi, step}、旧版裸项目 d、
+// 以及 {project:{...}} / {data:{...}} 这类顺手写的包装都认。
+function parseProjectImport(text: string): ParsedImport {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("这不是一个能读的项目文件（内容不是完整的 JSON）。请选「导出项目」导出的文件，或把整份文件内容原样粘贴进来，不要只粘一部分。");
+  }
+  if (!isRecord(parsed)) throw new Error("项目文件格式不对：最外层应该是一个 JSON 对象。");
+  let title: string | null = null;
+  let titleAuto = true;
+  let frames: ExportedFrame[] = [];
+  let node: Record<string, unknown> = parsed;
+  for (let depth = 0; depth < 4; depth++) {
+    if (typeof node.title === "string" && node.title.trim()) {
+      title = node.title.trim().slice(0, 80);
+      if (typeof node.titleAuto === "boolean") titleAuto = node.titleAuto;
+    }
+    if (isRecord(node.project)) {
+      if (typeof node.project.title === "string" && node.project.title.trim()) {
+        title = node.project.title.trim().slice(0, 80);
+        if (typeof node.project.titleAuto === "boolean") titleAuto = node.project.titleAuto;
+      }
+    }
+    if (Array.isArray(node.storyboardFrames)) {
+      frames = node.storyboardFrames.filter(
+        (f): f is ExportedFrame =>
+          isRecord(f) &&
+          typeof f.dataBase64 === "string" &&
+          f.dataBase64.length > 0 &&
+          typeof f.shotIndex === "number",
+      ) as ExportedFrame[];
+    }
+    if (isRecord(node.deck)) {
+      node = node.deck;
+      continue;
+    }
+    if (isRecord(node.d)) break;
+    if (Array.isArray(node.shots)) break;
+    if (isRecord(node.project) && (isRecord(node.project.d) || Array.isArray(node.project.shots))) {
+      node = node.project;
+      continue;
+    }
+    if (isRecord(node.data)) {
+      node = node.data;
+      continue;
+    }
+    break;
+  }
+  const dRaw: unknown = isRecord(node.d) ? node.d : node;
+  if (!isRecord(dRaw) || !Array.isArray(dRaw.shots) || dRaw.shots.length === 0) {
+    throw new Error("项目文件里没有分镜脚本（shots），不是完整的 Muse视频生成 项目文件，没有导入。");
+  }
+  if (!dRaw.shots.every((s) => isRecord(s))) {
+    throw new Error("项目文件里的分镜脚本格式不对，没有导入。");
+  }
+  const d: Record<string, unknown> = {
+    ...dRaw,
+    version: 1,
+    people: Array.isArray(dRaw.people) ? dRaw.people.filter(isRecord) : [],
+    // 镜头参考图只认文件里内嵌的 data 图片；外部链接一律清掉，
+    // 不让导入文件把查看者的浏览器带去加载第三方地址。
+    shots: (dRaw.shots as Record<string, unknown>[]).map((s) => ({
+      ...s,
+      image:
+        typeof s.image === "string" &&
+        /^data:image\/(jpeg|webp|png);base64,[\w+/=]+$/.test(s.image)
+          ? s.image
+          : "",
+    })),
+  };
+  const deck: Deck = {
+    d: d as Deck["d"],
+    si: typeof node.si === "number" ? node.si : 0,
+    pi: typeof node.pi === "number" ? node.pi : 0,
+    step: typeof node.step === "number" ? node.step : 0,
+  };
+  return { title, titleAuto: title ? titleAuto : true, deck, frames: frames.slice(0, 24) };
+}
+
+function safeFileName(title: string): string {
+  const cleaned = title.replace(/[\\/:*?"<>|]/g, "").trim().slice(0, 40);
+  return `${cleaned || "未命名项目"}-Muse视频项目.json`;
+}
+
+function downloadTextFile(text: string, name: string): void {
+  const blob = new Blob([text], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
 function fmtSavedAt(date: Date): string {
   return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
 }
@@ -123,6 +269,9 @@ declare global {
     __museSetSaveStatus?: (text: string, err?: boolean) => void;
     __museToast?: (text: string) => void;
     __museNewProject?: () => void;
+    // 项目导入/导出（v1.12.0）：顶栏「项目文件」菜单经此桥接 React。
+    __museImportProject?: () => void;
+    __museExportProject?: () => void;
     __museAiFill?: () => void;
     __museSetAiFillBusy?: (busy: boolean) => void;
     __museApplyProject?: (project: unknown) => boolean;
@@ -838,6 +987,198 @@ export function App() {
     }
   };
 
+  // 项目导入/导出（v1.12.0，KK 要求）：导出当前或指定项目成一个文件，
+  // 别的 Muse 的空间导入后完整还原成一个新项目（不覆盖现有项目）。
+  const [importOpen, setImportOpen] = useState(false);
+  const [importError, setImportError] = useState("");
+  const [importBusy, setImportBusy] = useState(false);
+  const [exportBusyId, setExportBusyId] = useState<number | "current" | null>(null);
+
+  const exportProject = async (id: number | null) => {
+    if (exportBusyId != null) return;
+    setExportBusyId(id ?? "current");
+    setProjError("");
+    try {
+      let title: string;
+      let titleAuto: boolean;
+      let deck: Deck;
+      if (id == null || id === currentIdRef.current) {
+        // 导出的是屏幕上这份最新草稿；顺手自动保存，保存失败也不挡导出。
+        void flushSaveRef.current();
+        const peek = window.__musePeekDeck?.();
+        if (!peek) throw new Error("工作台还没准备好，稍等一下再导出。");
+        deck = JSON.parse(
+          JSON.stringify({ d: peek.d, si: peek.si, pi: peek.pi, step: peek.step }),
+        ) as Deck;
+        const cur = projectsRef.current.find((p) => p.id === currentIdRef.current);
+        title = cur?.title ?? deriveTitle(deck.d.theme ?? "");
+        titleAuto = cur?.titleAuto ?? true;
+      } else {
+        const res = await api.getProject({ id });
+        if (!res.project) throw new Error("这个项目已经不在项目库里了，没有导出。");
+        deck = JSON.parse(res.project.data) as Deck;
+        title = res.project.title;
+        titleAuto = res.project.titleAuto;
+      }
+      // 已生成的分镜图一并带上，导入那边打开就能看到、生成视频也能带入。
+      const shots = Array.isArray(deck.d.shots) ? deck.d.shots : [];
+      const keys = shots.map((s) =>
+        computeShotKey(
+          deck.d as unknown as Record<string, unknown>,
+          s as unknown as Record<string, unknown>,
+        ),
+      );
+      const frames: ExportedFrame[] = [];
+      let frameMissed = 0;
+      if (keys.length) {
+        const listed = await api.listStoryboard({ shotKeys: keys });
+        const byKey = new Map(listed.frames.map((f) => [f.shotKey, f]));
+        for (let i = 0; i < shots.length; i++) {
+          const f = byKey.get(keys[i] ?? "");
+          if (!f || f.status !== "done" || !f.imageUrl) continue;
+          try {
+            const ref = await fetchAsRef(i, shots[i]?.title ?? "", f.imageUrl);
+            frames.push({
+              shotIndex: i,
+              shotKey: keys[i] ?? "",
+              title: shots[i]?.title ?? "",
+              ratio: f.ratio,
+              isDemo: f.isDemo,
+              mimeType: ref.mimeType,
+              dataBase64: ref.dataBase64,
+            });
+          } catch {
+            frameMissed += 1;
+          }
+        }
+      }
+      const file = {
+        format: PROJECT_FILE_FORMAT,
+        formatVersion: 1,
+        app: "Muse视频生成",
+        appVersion: APP_VERSION,
+        exportedAt: new Date().toISOString(),
+        project: { title, titleAuto, theme: (deck.d.theme ?? "").slice(0, 500) },
+        deck,
+        storyboardFrames: frames,
+      };
+      downloadTextFile(JSON.stringify(file, null, 2), safeFileName(title));
+      setProjOpen(false);
+      window.__museToast?.(
+        `已导出项目「${title}」：八步内容${frames.length ? `和 ${frames.length} 张分镜图` : ""}都在这一个文件里，在另一个 Muse 的「Muse视频生成」里点「导入项目」选它即可完整还原${frameMissed ? `（${frameMissed} 张分镜图没能读出来，未带上）` : ""}`,
+      );
+    } catch (e) {
+      setProjError(e instanceof Error ? e.message : "导出项目失败，请稍后再试");
+      setProjOpen(true);
+    } finally {
+      setExportBusyId(null);
+    }
+  };
+  const exportProjectRef = useRef(exportProject);
+  exportProjectRef.current = exportProject;
+
+  const importProject = async (text: string) => {
+    if (importBusy || projBusyRef.current) return;
+    setImportBusy(true);
+    setImportError("");
+    try {
+      if (!syncDoneRef.current) throw new Error("项目库还没打开，先稍等一下再导入。");
+      if (text.length > 40_000_000) throw new Error("这个项目文件太大了（超过 40MB），没有导入。");
+      const parsed = parseProjectImport(text);
+      projBusyRef.current = true;
+      setProjBusy(true);
+      try {
+        window.clearTimeout(saveTimerRef.current);
+        // 导入前先保存当前项目；保存失败就不导入，免得当前内容被顶掉。
+        if (!(await flushSaveRef.current())) {
+          throw new Error("当前项目没保存成功，没有导入。先点「重试保存」，保存好再导入。");
+        }
+        // 同名项目已存在就加后缀，不和原来的混在一起。
+        const baseTitle = parsed.title ?? deriveTitle(parsed.deck.d.theme ?? "");
+        const existing = new Set(projectsRef.current.map((p) => p.title));
+        let title = baseTitle;
+        if (existing.has(title)) {
+          title = `${baseTitle}（导入）`.slice(0, 80);
+          let n = 2;
+          while (existing.has(title)) {
+            title = `${baseTitle}（导入${n}）`.slice(0, 80);
+            n += 1;
+          }
+        }
+        const created = await api.createProject({
+          title,
+          titleAuto: parsed.title ? parsed.titleAuto : true,
+          theme: (parsed.deck.d.theme ?? "").slice(0, 500),
+          data: JSON.stringify(parsed.deck),
+        });
+        if (!window.__museLoadDeck?.(parsed.deck)) {
+          throw new Error("导入的项目草稿格式不对，已建的项目卡片可以删掉重试。");
+        }
+        setCurrentProject(created.project.id);
+        pendingSaveRef.current = null;
+        lastSavedJsonRef.current = currentDeckJson() ?? JSON.stringify(parsed.deck);
+        setSavedAt(new Date());
+        setSaveState("saved");
+        await queryClient.invalidateQueries({ queryKey: ["projects"] });
+        // 还原导出文件里带的分镜图（按镜头序号对到导入后的 shot_key）。
+        let frameNote = "";
+        if (parsed.frames.length) {
+          const peek = window.__musePeekDeck?.();
+          const shots = peek?.d.shots ?? parsed.deck.d.shots ?? [];
+          const keys = shots.map((s) =>
+            computeShotKey(
+              (peek?.d ?? parsed.deck.d) as unknown as Record<string, unknown>,
+              s as unknown as Record<string, unknown>,
+            ),
+          );
+          const toRestore = parsed.frames
+            .filter((f) => f.shotIndex >= 0 && f.shotIndex < keys.length)
+            .map((f) => ({
+              shotKey: keys[f.shotIndex] ?? f.shotKey,
+              title: typeof f.title === "string" ? f.title.slice(0, 200) : "",
+              ratio: typeof f.ratio === "string" ? f.ratio.slice(0, 20) : "16:9",
+              isDemo: f.isDemo === true,
+              mimeType: (REF_MIMES as readonly string[]).includes(f.mimeType)
+                ? f.mimeType
+                : ("image/webp" as const),
+              dataBase64: f.dataBase64,
+            }))
+            .filter((f) => f.shotKey);
+          if (toRestore.length) {
+            try {
+              const res = await api.restoreStoryboardFrames({ frames: toRestore });
+              frameNote = `，${res.restored + res.kept} 张分镜图已还原`;
+              await queryClient.invalidateQueries({ queryKey: ["storyboard"] });
+            } catch (e) {
+              frameNote = `；分镜图没能还原（${e instanceof Error ? e.message : "请稍后再试"}），项目文字内容已完整导入`;
+            }
+          }
+        }
+        setImportOpen(false);
+        setProjOpen(false);
+        setRenamingId(null);
+        setDeletingId(null);
+        const shotCount = parsed.deck.d.shots?.length ?? 0;
+        const peopleCount = parsed.deck.d.people?.length ?? 0;
+        window.__museToast?.(
+          `已导入项目「${title}」：环境、人物 ${peopleCount} 个、分镜 ${shotCount} 个镜头等八步内容已完整还原${frameNote}`,
+        );
+      } finally {
+        projBusyRef.current = false;
+        setProjBusy(false);
+      }
+    } catch (e) {
+      setImportError(e instanceof Error ? e.message : "导入项目失败，请稍后再试");
+    } finally {
+      setImportBusy(false);
+    }
+  };
+  const openImportRef = useRef(() => {});
+  openImportRef.current = () => {
+    setImportError("");
+    setImportOpen(true);
+  };
+
   // 首次打开项目库：库为空时把本机现有草稿迁移为第一个项目（标题取
   // 主题）；库里已有项目时打开上次的当前项目，本机缓存与服务端不一致
   // 时以本机为准回存（关页面前没来得及自动保存的编辑不丢）；本机没有
@@ -1233,6 +1574,8 @@ export function App() {
 
     window.__museAiFill = () => openAiFillRef.current();
     window.__museNewProject = () => void newProjectRef.current();
+    window.__museImportProject = () => openImportRef.current();
+    window.__museExportProject = () => void exportProjectRef.current(null);
 
     const style = document.createElement("style");
     style.textContent =
@@ -1240,7 +1583,7 @@ export function App() {
       "@media(max-width:860px){.bar{gap:2px;padding:0 6px}.bar .brand{font-size:12px;gap:2px;white-space:nowrap;letter-spacing:0}.brand span{font-size:9px!important;white-space:nowrap;margin-left:0!important}.brand img{width:24px!important;height:24px!important}.bar .history{display:none}#stepsBtn{padding:0 3px;font-size:11px;gap:2px}.bar .previewjump{width:28px;flex:none}}" +
       // 顶栏项目卡片条（v1.10.0）：去掉「影视分镜提示词工作台」后，
       // 顶栏主要放项目卡片；卡片区吃掉全部可用宽度，放几张由 JS 量宽决定。
-      "#projMount{flex:1 1 auto;min-width:0;position:relative;margin-left:4px}" +
+      "#projMount{flex:1 1 0;min-width:0;position:relative;margin-left:4px}" +
       // 「···」固定顶栏最右（v1.10.1，KK 要求）：挂载点在顶栏末尾，
       // 不随卡片多少移动；面板从三点下方右对齐展开。
       "#projDotsMount{flex:none;position:relative;display:flex;align-items:center}" +
@@ -1250,7 +1593,7 @@ export function App() {
       "@media(max-width:1100px){.bar .status{display:none}.bar .menu{display:none}}" +
       // 手机窄屏：顶栏两行——第一行品牌+步骤按钮，第二行整行放项目
       // 卡片（少放几张、多进三点），卡片名可辨认、按钮不重叠。
-      "@media(max-width:860px){:root{--bar:108px}.bar{flex-wrap:wrap;height:var(--bar);align-content:center;row-gap:6px;padding:6px 10px}#projMount{order:10;flex:1 1 auto;margin-left:0}#projDotsMount{order:11}#stepsBtn{margin-left:auto}.muse-proj-panel{position:fixed;left:8px;right:8px;top:calc(var(--bar) + 6px);width:auto;max-height:calc(100dvh - var(--bar) - 20px)}#fileButton{display:none!important}}" +
+      "@media(max-width:860px){:root{--bar:108px}.bar{flex-wrap:wrap;height:var(--bar);align-content:center;row-gap:6px;padding:6px 10px}#projMount{order:10;flex:1 1 calc(100% - 76px);margin-left:0}#projDotsMount{order:11}#stepsBtn{margin-left:auto}.muse-proj-panel{position:fixed;left:8px;right:8px;top:calc(var(--bar) + 6px);width:auto;max-height:calc(100dvh - var(--bar) - 20px)}#fileButton{display:none!important}}" +
       ".muse-dot{width:9px;height:9px;border-radius:50%;flex:none}" +
       ".muse-dot-gen{background:#ff8055;animation:musePulse 1.2s ease-in-out infinite}" +
       "@keyframes musePulse{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(255,128,85,.45)}50%{opacity:.55;box-shadow:0 0 0 5px rgba(255,128,85,0)}}" +
@@ -2135,6 +2478,35 @@ export function App() {
           <p style={{ margin: "8px 0 0", fontSize: 12.5, color: "#8f8f9e", lineHeight: 1.6 }}>
             顶栏卡片可拖动排序；放不下的项目都在这里，点名字切换。
           </p>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
+            <button
+              type="button"
+              className="btn hot compact"
+              style={{ minHeight: 40, padding: "0 16px", fontSize: 14, fontWeight: 700 }}
+              disabled={projBusy}
+              onClick={() => {
+                setProjOpen(false);
+                openImportRef.current();
+              }}
+              aria-label="导入项目"
+            >
+              导入项目
+            </button>
+            <button
+              type="button"
+              className="btn outline compact"
+              style={{ minHeight: 40, padding: "0 16px", fontSize: 14, fontWeight: 700 }}
+              disabled={projBusy || exportBusyId != null || !currentProject}
+              onClick={() => void exportProject(null)}
+              aria-label="导出当前项目"
+            >
+              {exportBusyId === "current" ? "导出中…" : "导出当前项目"}
+            </button>
+          </div>
+          <p style={{ margin: "6px 0 0", fontSize: 12.5, color: "#8f8f9e", lineHeight: 1.6 }}>
+            导出成一个文件，环境、人物、分镜脚本等八步内容和分镜图都在里面；在另一个 Muse
+            的这个空间点「导入项目」选这个文件，就能完整还原成一个新项目，不覆盖原有项目。
+          </p>
           <div
             style={{
               display: "flex",
@@ -2210,7 +2582,7 @@ export function App() {
                     gap: 6,
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "flex-start", gap: 6, minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "flex-start", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
                     <button
                       type="button"
                       disabled={projBusy}
@@ -2220,7 +2592,7 @@ export function App() {
                       }
                       aria-current={isCurrent ? "true" : undefined}
                       style={{
-                        flex: 1,
+                        flex: "1 1 150px",
                         minWidth: 0,
                         minHeight: 44,
                         display: "flex",
@@ -2287,6 +2659,17 @@ export function App() {
                       title="往后移"
                     >
                       ↓
+                    </button>
+                    <button
+                      type="button"
+                      className="btn ghost compact"
+                      style={{ minHeight: 36, padding: "0 10px", fontSize: 13, flex: "none" }}
+                      disabled={projBusy || exportBusyId != null}
+                      onClick={() => void exportProject(proj.id)}
+                      aria-label={`导出项目「${proj.title}」`}
+                      title="导出成一个文件，可在另一个 Muse 的空间导入还原"
+                    >
+                      {exportBusyId === proj.id ? "导出中…" : "导出"}
                     </button>
                     <button
                       type="button"
@@ -2429,10 +2812,31 @@ export function App() {
               flexWrap: "wrap",
             }}
           >
+            <button
+              type="button"
+              className="btn outline compact"
+              style={{ minHeight: 36, padding: "0 12px", fontSize: 13 }}
+              disabled={projBusy}
+              onClick={() => {
+                setProjOpen(false);
+                openImportRef.current();
+              }}
+              aria-label="导入项目文件"
+            >
+              导入项目
+            </button>
+            <button
+              type="button"
+              className="btn outline compact"
+              style={{ minHeight: 36, padding: "0 12px", fontSize: 13 }}
+              disabled={projBusy || exportBusyId != null || !currentProject}
+              onClick={() => void exportProject(null)}
+              aria-label="导出当前项目文件"
+            >
+              导出项目
+            </button>
             {(
               [
-                ["open", "打开 JSON"],
-                ["save", "保存 JSON"],
                 ["txt", "导出 TXT"],
                 ["samples", "载入示例"],
                 ["help", "使用说明"],
@@ -2464,6 +2868,14 @@ export function App() {
       {enlarged ? (
         <EnlargedPlayer enlarged={enlarged} onClose={() => setEnlarged(null)} />
       ) : null}
+      {importOpen ? (
+        <ImportProjectDialog
+          error={importError}
+          busy={importBusy}
+          onImport={(text) => void importProject(text)}
+          onClose={() => setImportOpen(false)}
+        />
+      ) : null}
       {aiOpen ? (
         <AiFillDialog
           idea={aiIdea}
@@ -2475,6 +2887,214 @@ export function App() {
         />
       ) : null}
     </>
+  );
+}
+
+// 导入项目弹窗（v1.12.0）：选「导出项目」导出的文件，或把整份文件
+// 内容粘贴进来；导入后新建一个项目完整还原，不覆盖现有项目。
+function ImportProjectDialog({
+  error,
+  busy,
+  onImport,
+  onClose,
+}: {
+  error: string;
+  busy: boolean;
+  onImport: (text: string) => void;
+  onClose: () => void;
+}) {
+  const [fileName, setFileName] = useState("");
+  const [pasteText, setPasteText] = useState("");
+  const [localError, setLocalError] = useState("");
+  const fileTextRef = useRef<string | null>(null);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose, busy]);
+
+  const pickFile = async (file: File | undefined) => {
+    if (!file) return;
+    setLocalError("");
+    if (file.size > 40_000_000) {
+      setLocalError("这个项目文件太大了（超过 40MB），没有导入。");
+      return;
+    }
+    try {
+      fileTextRef.current = await file.text();
+      setFileName(file.name);
+      setPasteText("");
+    } catch {
+      setLocalError("这个文件读不出来，换一个项目文件再试。");
+    }
+  };
+  const submit = () => {
+    const text = fileTextRef.current ?? pasteText.trim();
+    if (!text) {
+      setLocalError("先选一个导出的项目文件，或把整份项目文件内容粘贴进来，再点导入。");
+      return;
+    }
+    setLocalError("");
+    onImport(text);
+  };
+  const shownError = localError || error;
+
+  return createPortal(
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="导入项目"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !busy) onClose();
+      }}
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 9998,
+        background: "rgba(0,0,0,.62)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: 16,
+      }}
+    >
+      <div
+        style={{
+          width: "100%",
+          maxWidth: 560,
+          maxHeight: "88vh",
+          overflowY: "auto",
+          background: "#1b1b1f",
+          border: "1px solid #36363d",
+          borderRadius: 16,
+          padding: 20,
+          display: "flex",
+          flexDirection: "column",
+          gap: 12,
+          color: "#f5f4f2",
+          boxShadow: "0 18px 50px rgba(0,0,0,.55)",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <h2 style={{ fontSize: 18, margin: 0, flex: 1 }}>导入项目</h2>
+          <button
+            type="button"
+            className="btn ghost compact"
+            aria-label="关闭导入项目"
+            disabled={busy}
+            onClick={onClose}
+            style={{ minHeight: 34, width: 34, padding: 0, fontSize: 16 }}
+          >
+            ×
+          </button>
+        </div>
+        <p style={{ margin: 0, fontSize: 14, lineHeight: 1.65, color: "#c9c9d1" }}>
+          选择在另一个 Muse 的「Muse视频生成」里用「导出项目」导出的文件，导入后会新建一个项目，把基础参数、画面风格、场景环境、人物设定、分镜脚本、声音设计、负向提示词、核心创意和分镜图完整还原，不会覆盖你现有的项目。
+        </p>
+        <label htmlFor="importProjectFile" style={{ fontSize: 14, fontWeight: 600 }}>
+          项目文件
+        </label>
+        <input
+          id="importProjectFile"
+          type="file"
+          accept="application/json,.json"
+          aria-label="选择要导入的项目文件"
+          disabled={busy}
+          onChange={(e) => void pickFile(e.target.files?.[0])}
+          style={{
+            width: "100%",
+            boxSizing: "border-box",
+            background: "#141417",
+            border: "1px solid #36363d",
+            borderRadius: 10,
+            padding: "10px 12px",
+            color: "#f5f4f2",
+            fontSize: 14,
+          }}
+        />
+        {fileName ? (
+          <p role="status" style={{ margin: 0, fontSize: 13.5, color: "#ffb59d" }}>
+            已选文件「{fileName}」，点下面「导入项目」即可还原。
+          </p>
+        ) : null}
+        <label htmlFor="importProjectPaste" style={{ fontSize: 14, fontWeight: 600 }}>
+          或者粘贴整份项目文件内容
+        </label>
+        <textarea
+          id="importProjectPaste"
+          value={pasteText}
+          onChange={(e) => {
+            setPasteText(e.target.value);
+            if (e.target.value.trim()) {
+              fileTextRef.current = null;
+              setFileName("");
+            }
+          }}
+          rows={5}
+          disabled={busy}
+          placeholder="把导出的项目文件内容整份粘贴到这里（从 { 开始到 } 结束）"
+          aria-label="粘贴整份项目文件内容"
+          style={{
+            width: "100%",
+            boxSizing: "border-box",
+            background: "#141417",
+            border: "1px solid #36363d",
+            borderRadius: 10,
+            padding: "10px 12px",
+            color: "#f5f4f2",
+            fontSize: 13,
+            lineHeight: 1.6,
+            resize: "vertical",
+          }}
+        />
+        {busy ? (
+          <>
+            <div className="muse-progress" role="progressbar" aria-label="导入项目中" />
+            <p role="status" style={{ margin: 0, fontSize: 14, color: "#ffb59d" }}>
+              正在导入并完整还原项目…
+            </p>
+          </>
+        ) : null}
+        {shownError ? (
+          <p
+            role="alert"
+            style={{
+              margin: 0,
+              fontSize: 14,
+              lineHeight: 1.6,
+              color: "#ff9d8a",
+              overflowWrap: "anywhere",
+            }}
+          >
+            {shownError}
+          </p>
+        ) : null}
+        <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn outline"
+            onClick={onClose}
+            disabled={busy}
+            style={{ minHeight: 44, padding: "0 18px", fontSize: 15 }}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            className="btn hot"
+            onClick={submit}
+            disabled={busy}
+            aria-label="确认导入项目"
+            style={{ minHeight: 44, padding: "0 22px", fontSize: 15, fontWeight: 700 }}
+          >
+            {busy ? "导入中…" : "导入项目"}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
   );
 }
 
